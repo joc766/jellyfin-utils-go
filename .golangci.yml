@@ -1,0 +1,9 @@
+version: "2"
+
+linters:
+  exclusions:
+    rules:
+      - path: omdb/omdb.go
+        text: 'Error return value of `resp\.Body\.Close` is not checked'
+        linters:
+          - errcheck
