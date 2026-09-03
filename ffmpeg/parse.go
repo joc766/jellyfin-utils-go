@@ -10,7 +10,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 )
 
 type ProgressState struct {
@@ -21,9 +20,72 @@ type ProgressState struct {
 	Speed          string
 }
 
-var outTimePattern = regexp.MustCompile(`^out_time_us=(\d+)$`)
-var speedPattern = regexp.MustCompile(`^speed=\s*(\d+\.\d+)x$`)
-var sizePattern = regexp.MustCompile(`^total_size=(\d+)$`)
+type OutTimeDetails struct {
+	OutTime        int
+	OutTimeSeconds float64
+}
+
+type SpeedDetails struct {
+	Speed string
+}
+
+type SizeDetails struct {
+	TotalSize int64
+}
+
+type FinishedDetails struct {
+	Finished bool
+}
+
+type ParseFunc func([]string) (any, error)
+
+type patternMatcher struct {
+	name  string
+	re    *regexp.Regexp
+	parse ParseFunc
+}
+
+func parseOutTime(groups []string) (any, error) {
+	outTime, err := strconv.Atoi(groups[1])
+	if err != nil {
+		return nil, fmt.Errorf("error parsing outTime: %v", err)
+	}
+	return OutTimeDetails{OutTime: outTime}, err
+}
+
+func parseSpeed(groups []string) (any, error) {
+	formattedSpeed, err := formatSigDigits(groups[1], 3)
+	if err != nil {
+		return nil, fmt.Errorf("error formatting significant digits of speed: %v", err)
+	}
+	return SpeedDetails{Speed: formattedSpeed}, nil
+}
+
+func parseSize(groups []string) (any, error) {
+	size, err := strconv.ParseInt(groups[1], 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("error casting total_size to int: %v", err)
+	}
+	return SizeDetails{TotalSize: size}, nil
+}
+
+var patterns []patternMatcher = []patternMatcher{
+	{
+		name:  "outtime",
+		re:    regexp.MustCompile(`^out_time_us=(\d+)$`),
+		parse: parseOutTime,
+	},
+	{
+		name:  "speed",
+		re:    regexp.MustCompile(`^speed=\s*(\d+\.\d+)x$`),
+		parse: parseSpeed,
+	},
+	{
+		name:  "size",
+		re:    regexp.MustCompile(`^total_size=(\d+)$`),
+		parse: parseSize,
+	},
+}
 
 func formatSigDigits(val string, digits int) (string, error) {
 	var padding int
@@ -49,58 +111,32 @@ func formatSigDigits(val string, digits int) (string, error) {
 
 }
 
-func parseOutTime(line string) (bool, int) {
-	if timeMatch := outTimePattern.FindStringSubmatch(line); timeMatch != nil {
-		outTime, err := strconv.Atoi(timeMatch[1])
-		if err != nil {
-			log.Println("Error parsing outTime:", err)
-			return false, 0
+func (p *ProgressState) parseLine(line string) bool {
+	var details any
+	var err error
+	for _, pattern := range patterns {
+		if groups := pattern.re.FindStringSubmatch(line); groups != nil {
+			details, err = pattern.parse(groups)
+			if err != nil {
+				log.Fatal(err)
+			}
 		}
-		return true, outTime
 	}
-	return false, 0
-}
 
-func parseSpeed(line string) (bool, string) {
-	if speedMatch := speedPattern.FindStringSubmatch(line); speedMatch != nil {
-		speed := fmt.Sprintf("%v", speedMatch[1])
-		formattedSpeed, err := formatSigDigits(speed, 3)
-		if err != nil {
-			log.Println("Some error")
-			return false, ""
-		}
-		return true, fmt.Sprintf("%sx", formattedSpeed)
-	}
-	return false, ""
-}
-
-func parseSize(line string) (bool, int64) {
-	if sizeMatch := sizePattern.FindStringSubmatch(line); sizeMatch != nil {
-		size, err := strconv.ParseInt(sizeMatch[1], 10, 64)
-		if err != nil {
-			log.Println("error casting total_size to int:")
-			return false, 0
-		}
-		return true, size
-	}
-	return false, 0
-
-}
-
-func (p *ProgressState) handleLine(line string) bool {
-	if match, outTime := parseOutTime(line); match {
-		p.OutTime = outTime
-		p.OutTimeSeconds = float64(outTime) / float64(1_000_000)
+	switch d := details.(type) {
+	case SpeedDetails:
+		p.Speed = d.Speed
 		return true
-	} else if match, speed := parseSpeed(line); match {
-		p.Speed = speed
+	case OutTimeDetails:
+		p.OutTime = d.OutTime
+		p.OutTimeSeconds = d.OutTimeSeconds
 		return true
-	} else if match, size := parseSize(line); match {
-		p.TotalSize = size
+	case SizeDetails:
+		p.TotalSize = d.TotalSize
 		return true
+	default:
+		return false
 	}
-
-	return false
 }
 
 func ParseProgress(ctx context.Context, r io.Reader, onProgress func(ProgressState)) {
@@ -111,18 +147,15 @@ func ParseProgress(ctx context.Context, r io.Reader, onProgress func(ProgressSta
 		case <-ctx.Done():
 			return
 		default:
-			if state.handleLine(scanner.Text()) {
+			if state.parseLine(scanner.Text()) {
 				if onProgress != nil {
 					onProgress(state)
 				}
 			}
-			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	state.Finished = true
-	onProgress(state)
 
 	if err := scanner.Err(); err != nil {
-		log.Println("error during scanning:", err)
+		log.Fatal("error during scanning:", err)
 	}
 }
