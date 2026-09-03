@@ -1,20 +1,26 @@
 package ffmpeg
 
 import (
+	"bufio"
 	"context"
+	"io"
+	"log"
 	"sync"
+	"time"
 )
 
 type ProgressTracker struct {
 	mu          sync.Mutex
-	State       ProgressState
+	State       *ProgressState
 	subscribers map[chan ProgressState]struct{}
 }
 
-func NewProgressTracker() *ProgressTracker {
+func NewProgressTracker(duration float64) *ProgressTracker {
 	return &ProgressTracker{
-		mu:          sync.Mutex{},
-		State:       ProgressState{},
+		mu: sync.Mutex{},
+		State: &ProgressState{
+			Duration: duration,
+		},
 		subscribers: make(map[chan ProgressState]struct{}),
 	}
 }
@@ -38,15 +44,13 @@ func (t *ProgressTracker) Subscribe(ctx context.Context) chan ProgressState {
 	return ch
 }
 
-func (t *ProgressTracker) Update(state ProgressState) {
+func (t *ProgressTracker) Update() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	t.State = state
-
 	for ch := range t.subscribers {
 		select {
-		case ch <- t.State:
+		case ch <- *t.State:
 		default:
 			// replace the stale pending update
 			select {
@@ -55,9 +59,28 @@ func (t *ProgressTracker) Update(state ProgressState) {
 			}
 
 			select {
-			case ch <- t.State:
+			case ch <- *t.State:
 			default:
 			}
 		}
+	}
+}
+
+func (t *ProgressTracker) ScanProgress(ctx context.Context, r io.Reader) {
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+			if t.State.parseLine(scanner.Text()) {
+				t.Update()
+				time.Sleep(time.Millisecond * 50)
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		log.Fatal("error during scanning:", err)
 	}
 }

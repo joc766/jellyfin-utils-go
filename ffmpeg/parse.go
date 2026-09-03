@@ -2,10 +2,7 @@
 package ffmpeg
 
 import (
-	"bufio"
-	"context"
 	"fmt"
-	"io"
 	"log"
 	"regexp"
 	"strconv"
@@ -16,6 +13,8 @@ type ProgressState struct {
 	Finished       bool
 	OutTime        int
 	OutTimeSeconds float64
+	Percent        float64
+	Duration       float64
 	TotalSize      int64
 	Speed          string
 }
@@ -50,7 +49,8 @@ func parseOutTime(groups []string) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error parsing outTime: %v", err)
 	}
-	return OutTimeDetails{OutTime: outTime}, err
+	outTimeSeconds := float64(outTime) / float64(1_000_000)
+	return OutTimeDetails{OutTime: outTime, OutTimeSeconds: outTimeSeconds}, err
 }
 
 func parseSpeed(groups []string) (any, error) {
@@ -69,6 +69,18 @@ func parseSize(groups []string) (any, error) {
 	return SizeDetails{TotalSize: size}, nil
 }
 
+func parseProgress(groups []string) (any, error) {
+	switch groups[1] {
+	case "continue":
+		return FinishedDetails{Finished: false}, nil
+	case "finished":
+		return FinishedDetails{Finished: true}, nil
+	default:
+		return FinishedDetails{Finished: false}, nil
+	}
+
+}
+
 var patterns []patternMatcher = []patternMatcher{
 	{
 		name:  "outtime",
@@ -84,6 +96,11 @@ var patterns []patternMatcher = []patternMatcher{
 		name:  "size",
 		re:    regexp.MustCompile(`^total_size=(\d+)$`),
 		parse: parseSize,
+	},
+	{
+		name:  "progress",
+		re:    regexp.MustCompile(`^progress=(.+)$`),
+		parse: parseProgress,
 	},
 }
 
@@ -130,32 +147,21 @@ func (p *ProgressState) parseLine(line string) bool {
 	case OutTimeDetails:
 		p.OutTime = d.OutTime
 		p.OutTimeSeconds = d.OutTimeSeconds
+		p.Percent = p.OutTimeSeconds / p.Duration * 100
+		if p.Percent > 100.0 {
+			p.Percent = 100.0
+		}
 		return true
 	case SizeDetails:
 		p.TotalSize = d.TotalSize
 		return true
+	case FinishedDetails:
+		p.Finished = d.Finished
+		if p.Finished {
+			p.Percent = 100.0
+		}
+		return true
 	default:
 		return false
-	}
-}
-
-func ParseProgress(ctx context.Context, r io.Reader, onProgress func(ProgressState)) {
-	state := ProgressState{}
-	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			if state.parseLine(scanner.Text()) {
-				if onProgress != nil {
-					onProgress(state)
-				}
-			}
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		log.Fatal("error during scanning:", err)
 	}
 }
