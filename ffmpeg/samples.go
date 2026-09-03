@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 func SampleRendering() {
@@ -27,26 +27,43 @@ func SampleRendering() {
 	}
 	fmt.Print("\r\033[K")
 
-	path := "/Users/jack/workspace/github.com/joc766/jellyfin-utils-go/ffmpeg/testdata.txt"
-	file, err := os.Open(path)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// TODO: replace command with ffmpeg
+	dummyCommand := exec.CommandContext(ctx, "/Users/jack/workspace/github.com/joc766/jellyfin-utils-go/ffmpeg/process.sh")
+	stdout, err := dummyCommand.StdoutPipe()
 	if err != nil {
-		fmt.Println("error opening file:", err)
+		fmt.Println("error connecting to stdout", err)
+		cancel()
 		return
 	}
-	defer file.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+
 	tracker := NewProgressTracker(duration)
 	updates := tracker.Subscribe(ctx)
 
-	go func() {
-		tracker.ScanProgress(ctx, file)
-		cancel()
-	}()
+	wg.Go(func() {
+		defer cancel()
+		if err := tracker.ScanProgress(ctx, stdout); err != nil {
+			log.Println("Error during scanning:", err)
+		}
+	})
+
+	if err := dummyCommand.Start(); err != nil {
+		fmt.Println("error starting process:", err)
+		return
+	}
 
 	render := BasicRender{}
 	for state := range updates {
 		render.Render(state)
 	}
+
+	if err := dummyCommand.Wait(); err != nil {
+		log.Fatalf("command finished with error: %v", err)
+	}
+
+	wg.Wait()
 
 }

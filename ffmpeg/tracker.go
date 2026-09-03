@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"io"
-	"log"
 	"sync"
 	"time"
 )
@@ -66,14 +65,18 @@ func (t *ProgressTracker) Update() {
 	}
 }
 
-func (t *ProgressTracker) ScanProgress(ctx context.Context, r io.Reader) {
+func (t *ProgressTracker) ScanProgress(ctx context.Context, r io.Reader) error {
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		default:
-			if t.State.parseLine(scanner.Text()) {
+			isUpdate, err := t.State.parseLine(scanner.Text())
+			if err != nil {
+				return err
+			}
+			if isUpdate {
 				t.Update()
 				time.Sleep(time.Millisecond * 50)
 			}
@@ -81,6 +84,8 @@ func (t *ProgressTracker) ScanProgress(ctx context.Context, r io.Reader) {
 	}
 
 	if err := scanner.Err(); err != nil {
-		log.Fatal("error during scanning:", err)
+		return err
 	}
+
+	return nil
 }

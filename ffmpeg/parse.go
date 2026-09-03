@@ -3,7 +3,6 @@ package ffmpeg
 
 import (
 	"fmt"
-	"log"
 	"regexp"
 	"strconv"
 	"strings"
@@ -128,14 +127,14 @@ func formatSigDigits(val string, digits int) (string, error) {
 
 }
 
-func (p *ProgressState) parseLine(line string) bool {
+func (p *ProgressState) parseLine(line string) (bool, error) {
 	var details any
 	var err error
 	for _, pattern := range patterns {
 		if groups := pattern.re.FindStringSubmatch(line); groups != nil {
 			details, err = pattern.parse(groups)
 			if err != nil {
-				log.Fatal(err)
+				return false, err
 			}
 		}
 	}
@@ -143,7 +142,7 @@ func (p *ProgressState) parseLine(line string) bool {
 	switch d := details.(type) {
 	case SpeedDetails:
 		p.Speed = d.Speed
-		return true
+		return true, nil
 	case OutTimeDetails:
 		p.OutTime = d.OutTime
 		p.OutTimeSeconds = d.OutTimeSeconds
@@ -151,17 +150,17 @@ func (p *ProgressState) parseLine(line string) bool {
 		if p.Percent > 100.0 {
 			p.Percent = 100.0
 		}
-		return true
+		return true, nil
 	case SizeDetails:
 		p.TotalSize = d.TotalSize
-		return true
+		return true, nil
 	case FinishedDetails:
 		p.Finished = d.Finished
 		if p.Finished {
 			p.Percent = 100.0
 		}
-		return true
+		return true, nil
 	default:
-		return false
+		return false, nil
 	}
 }
