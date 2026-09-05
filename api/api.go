@@ -29,8 +29,8 @@ func writeSSE(w http.ResponseWriter, event string, value any) error {
 
 func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if tracker.State.Finished {
-			http.Error(w, "progress has already completed for this task", http.StatusBadRequest)
+		if tracker.Subscribers[1] == nil {
+			http.Error(w, "Process not found", http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -42,13 +42,16 @@ func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
 			return
 		}
 
-		updates := tracker.Subscribe(r.Context())
+		updates := tracker.Subscribe(r.Context(), 1)
 
 		for {
 			select {
 			case <-r.Context().Done():
 				return
-			case state := <-updates:
+			case state, ok := <-updates:
+				if !ok {
+					return
+				}
 				err := writeSSE(w, "progress", state)
 				if err != nil {
 					http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
@@ -72,23 +75,32 @@ func withCORS(next http.Handler) http.Handler {
 			return
 		}
 
+		log.Printf("%v %v", r.Method, r.URL.Path)
+
 		next.ServeHTTP(w, r)
 	})
 }
 
+// TODO: add database state to send an initial value upon connect instead of waiting for next event.
 func main() {
 	tracker := ffmpeg.NewProgressTracker()
-	ctx, cancel := context.WithCancel(context.Background())
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /progress", progressHandler(tracker))
 	mux.HandleFunc("POST /startProgress", func(w http.ResponseWriter, r *http.Request) {
-		reader, err := os.Open("/Users/jack/workspace/github.com/joc766/jellyfin-utils-go/ffmpeg/testdata.txt")
-		if err != nil {
-			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
-		}
 		go func() {
-			ffmpeg.ParseProgress(ctx, reader, tracker.Update)
-			cancel()
+			reader, err := os.Open("/Users/jackoconnor/Projects/github.com/joc766/jellyfin-utils-go/ffmpeg/testdata.txt")
+			if err != nil {
+				http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
+			}
+			tracker.Add(1)
+			defer reader.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			updateStateCh := ffmpeg.ScanProgress(ctx, reader, 1280.67)
+			for state := range updateStateCh {
+				tracker.Update(1, state)
+			}
+			tracker.Remove(1)
 		}()
 		w.WriteHeader(http.StatusOK)
 	})

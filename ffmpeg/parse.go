@@ -72,7 +72,7 @@ func parseProgress(groups []string) (any, error) {
 	switch groups[1] {
 	case "continue":
 		return FinishedDetails{Finished: false}, nil
-	case "finished":
+	case "end":
 		return FinishedDetails{Finished: true}, nil
 	default:
 		return FinishedDetails{Finished: false}, nil
@@ -125,42 +125,4 @@ func formatSigDigits(val string, digits int) (string, error) {
 	}
 	return string(val[:digits+1]), nil
 
-}
-
-func (p *ProgressState) parseLine(line string) (bool, error) {
-	var details any
-	var err error
-	for _, pattern := range patterns {
-		if groups := pattern.re.FindStringSubmatch(line); groups != nil {
-			details, err = pattern.parse(groups)
-			if err != nil {
-				return false, err
-			}
-		}
-	}
-
-	switch d := details.(type) {
-	case SpeedDetails:
-		p.Speed = d.Speed
-		return true, nil
-	case OutTimeDetails:
-		p.OutTime = d.OutTime
-		p.OutTimeSeconds = d.OutTimeSeconds
-		p.Percent = p.OutTimeSeconds / p.Duration * 100
-		if p.Percent > 100.0 {
-			p.Percent = 100.0
-		}
-		return true, nil
-	case SizeDetails:
-		p.TotalSize = d.TotalSize
-		return true, nil
-	case FinishedDetails:
-		p.Finished = d.Finished
-		if p.Finished {
-			p.Percent = 100.0
-		}
-		return true, nil
-	default:
-		return false, nil
-	}
 }
