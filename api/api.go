@@ -29,10 +29,6 @@ func writeSSE(w http.ResponseWriter, event string, value any) error {
 
 func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if tracker.Subscribers[1] == nil {
-			http.Error(w, "Process not found", http.StatusBadRequest)
-			return
-		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 
@@ -43,6 +39,10 @@ func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
 		}
 
 		updates := tracker.Subscribe(r.Context(), 1)
+		if updates == nil {
+			http.Error(w, fmt.Sprintf("Process not found: %v", 1), http.StatusBadRequest)
+
+		}
 
 		for {
 			select {
@@ -87,13 +87,19 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /progress", progressHandler(tracker))
 	mux.HandleFunc("POST /startProgress", func(w http.ResponseWriter, r *http.Request) {
+		reader, err := os.Open("/Users/jackoconnor/Projects/github.com/joc766/jellyfin-utils-go/ffmpeg/testdata.txt")
+		if err != nil {
+			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
+			return
+		}
+		defer reader.Close()
+
+		err = tracker.Add(1)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("%v", err), http.StatusBadRequest)
+			return
+		}
 		go func() {
-			reader, err := os.Open("/Users/jackoconnor/Projects/github.com/joc766/jellyfin-utils-go/ffmpeg/testdata.txt")
-			if err != nil {
-				http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
-			}
-			tracker.Add(1)
-			defer reader.Close()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			updateStateCh := ffmpeg.ScanProgress(ctx, reader, 1280.67)

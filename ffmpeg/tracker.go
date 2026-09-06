@@ -3,6 +3,7 @@ package ffmpeg
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"sync"
@@ -11,30 +12,34 @@ import (
 
 type ProgressTracker struct {
 	mu          sync.Mutex
-	Subscribers map[int]map[chan ProgressState]struct{}
+	subscribers map[int]map[chan ProgressState]struct{}
 }
 
 func NewProgressTracker() *ProgressTracker {
 	return &ProgressTracker{
 		mu:          sync.Mutex{},
-		Subscribers: make(map[int]map[chan ProgressState]struct{}),
+		subscribers: make(map[int]map[chan ProgressState]struct{}),
 	}
 }
 
-func (t *ProgressTracker) Add(pid int) {
+func (t *ProgressTracker) Add(pid int) error {
 	t.mu.Lock()
-	t.Subscribers[pid] = make(map[chan ProgressState]struct{})
+	if _, ok := t.subscribers[pid]; ok {
+		return fmt.Errorf("PID %d already exists", pid)
+	}
+	t.subscribers[pid] = make(map[chan ProgressState]struct{})
 	t.mu.Unlock()
+	return nil
 }
 
 func (t *ProgressTracker) Remove(pid int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	for ch := range t.Subscribers[pid] {
+	for ch := range t.subscribers[pid] {
 		close(ch)
 	}
-	delete(t.Subscribers, pid)
+	delete(t.subscribers, pid)
 }
 
 func (t *ProgressTracker) Subscribe(ctx context.Context, pid int) chan ProgressState {
@@ -42,11 +47,11 @@ func (t *ProgressTracker) Subscribe(ctx context.Context, pid int) chan ProgressS
 	defer t.mu.Unlock()
 	// use buffered chan with cap 1 so that a recent state is always available even when reading is slow
 	ch := make(chan ProgressState, 1)
-	if t.Subscribers[pid] == nil {
+	if t.subscribers[pid] == nil {
 		log.Println("Process not found:", pid)
 		return nil
 	}
-	t.Subscribers[pid][ch] = struct{}{}
+	t.subscribers[pid][ch] = struct{}{}
 
 	go func() {
 		<-ctx.Done()
@@ -54,8 +59,8 @@ func (t *ProgressTracker) Subscribe(ctx context.Context, pid int) chan ProgressS
 		t.mu.Lock()
 		defer t.mu.Unlock()
 
-		if _, ok := t.Subscribers[pid][ch]; ok {
-			delete(t.Subscribers[pid], ch)
+		if _, ok := t.subscribers[pid][ch]; ok {
+			delete(t.subscribers[pid], ch)
 			close(ch)
 		}
 	}()
@@ -67,7 +72,7 @@ func (t *ProgressTracker) Update(pid int, state ProgressState) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	for ch := range t.Subscribers[pid] {
+	for ch := range t.subscribers[pid] {
 		select {
 		case ch <- state:
 		default:
