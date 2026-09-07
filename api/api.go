@@ -41,7 +41,7 @@ func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
 		updates := tracker.Subscribe(r.Context(), 1)
 		if updates == nil {
 			http.Error(w, fmt.Sprintf("Process not found: %v", 1), http.StatusBadRequest)
-
+			return
 		}
 
 		for {
@@ -92,15 +92,16 @@ func main() {
 			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
 			return
 		}
-		defer reader.Close()
 
 		err = tracker.Add(1)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("%v", err), http.StatusBadRequest)
 			return
 		}
+
+		ctx, cancel := context.WithCancel(context.Background())
 		go func() {
-			ctx, cancel := context.WithCancel(context.Background())
+			defer reader.Close()
 			defer cancel()
 			updateStateCh := ffmpeg.ScanProgress(ctx, reader, 1280.67)
 			for state := range updateStateCh {

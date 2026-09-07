@@ -97,43 +97,42 @@ func ScanProgress(ctx context.Context, r io.Reader, duration float64) chan Progr
 		defer close(ch)
 		currState := ProgressState{}
 		scanner := bufio.NewScanner(r)
-	scanLoop:
 		for scanner.Scan() {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			default:
-				var details any
-				var err error
-				for _, pattern := range patterns {
-					if groups := pattern.re.FindStringSubmatch(scanner.Text()); groups != nil {
-						details, err = pattern.parse(groups)
-						if err != nil {
-							log.Println("Error during parsing")
-						}
+			}
+			var details any
+			var err error
+			for _, pattern := range patterns {
+				if groups := pattern.re.FindStringSubmatch(scanner.Text()); groups != nil {
+					details, err = pattern.parse(groups)
+					if err != nil {
+						log.Println("Error during parsing")
 					}
 				}
-				switch d := details.(type) {
-				case SpeedDetails:
-					currState.Speed = d.Speed
-				case OutTimeDetails:
-					currState.OutTime = d.OutTime
-					currState.OutTimeSeconds = d.OutTimeSeconds
-					currState.Percent = d.OutTimeSeconds / duration * 100
-				case SizeDetails:
-					currState.TotalSize = d.TotalSize
-				case FinishedDetails:
-					currState.Finished = d.Finished
-					if currState.Finished {
-						currState.Percent = 100.0
-						ch <- currState
-						break scanLoop
-					}
-					// send state over channel once "progress" line is parsed
-					ch <- currState
-					currState = ProgressState{}
-					time.Sleep(time.Millisecond * 50)
+			}
+
+			switch d := details.(type) {
+			case SpeedDetails:
+				currState.Speed = d.Speed
+			case OutTimeDetails:
+				currState.OutTime = d.OutTime
+				currState.OutTimeSeconds = d.OutTimeSeconds
+				currState.Percent = d.OutTimeSeconds / duration * 100
+			case SizeDetails:
+				currState.TotalSize = d.TotalSize
+			case FinishedDetails:
+				currState.Finished = d.Finished
+				if currState.Finished {
+					currState.Percent = 100.0
 				}
+				select {
+				case <-ctx.Done():
+					return
+				case ch <- currState:
+				}
+				currState = ProgressState{}
+				time.Sleep(time.Millisecond * 50)
 			}
 		}
 		if err := scanner.Err(); err != nil {
