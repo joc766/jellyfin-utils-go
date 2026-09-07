@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
+	"strconv"
 
 	"github.com/joc766/jellyfin-utils-go/ffmpeg"
 )
@@ -38,9 +38,17 @@ func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
 			return
 		}
 
-		updates := tracker.Subscribe(r.Context(), 1)
+		// get the process ID specified
+		queryParams := r.URL.Query()
+		pid, err := strconv.Atoi(queryParams.Get("taskID"))
+		if err != nil {
+			http.Error(w, "missing taskID parameter", http.StatusBadRequest)
+			return
+		}
+
+		updates := tracker.Subscribe(r.Context(), pid)
 		if updates == nil {
-			http.Error(w, fmt.Sprintf("Process not found: %v", 1), http.StatusBadRequest)
+			http.Error(w, fmt.Sprintf("Process not found: %v", pid), http.StatusBadRequest)
 			return
 		}
 
@@ -61,7 +69,22 @@ func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
 			}
 		}
 	}
+}
 
+func getTasksHandler(t *ffmpeg.ProgressTracker) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		pids := t.GetPids()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Accept", "application/json")
+
+		data, err := json.Marshal(pids)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write(data)
+	}
 }
 
 func withCORS(next http.Handler) http.Handler {
@@ -86,30 +109,57 @@ func main() {
 	tracker := ffmpeg.NewProgressTracker()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /progress", progressHandler(tracker))
+	mux.HandleFunc("GET /tasks", getTasksHandler(tracker))
 	mux.HandleFunc("POST /startProgress", func(w http.ResponseWriter, r *http.Request) {
-		reader, err := os.Open("/Users/jackoconnor/Projects/github.com/joc766/jellyfin-utils-go/ffmpeg/testdata.txt")
-		if err != nil {
-			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
-			return
-		}
 
-		err = tracker.Add(1)
+		path := "/Users/jackoconnor/Downloads/jellyfin/raw/movie/test/test-small-mkv.mkv"
+		duration, err := ffmpeg.GetDuration(path)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("%v", err), http.StatusBadRequest)
+			http.Error(w, "Failed to get duration", http.StatusInternalServerError)
 			return
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
+		cmd := ffmpeg.SampleCmd(ctx, path)
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
+			cancel()
+			return
+		}
+
+		if err := cmd.Start(); err != nil {
+			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
+			cancel()
+			return
+		}
+
+		pid := cmd.Process.Pid
+		err = tracker.Add(pid)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("%v", err), http.StatusBadRequest)
+			cancel()
+			return
+		}
+
 		go func() {
-			defer reader.Close()
 			defer cancel()
-			updateStateCh := ffmpeg.ScanProgress(ctx, reader, 1280.67)
+			updateStateCh := ffmpeg.ScanProgress(ctx, stdout, duration)
 			for state := range updateStateCh {
-				tracker.Update(1, state)
+				tracker.Update(pid, state)
 			}
-			tracker.Remove(1)
+			tracker.Remove(pid)
 		}()
+		taskData := map[string]int{
+			"taskID": pid,
+		}
+		data, err := json.Marshal(taskData)
+		if err != nil {
+			http.Error(w, "Unable to prepare response data", http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
+		w.Write(data)
 	})
 
 	srv := &http.Server{

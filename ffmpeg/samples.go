@@ -7,10 +7,9 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
 )
 
-func getDuration(path string) (float64, error) {
+func GetDuration(path string) (float64, error) {
 	_, err := os.Stat(path)
 	if err != nil {
 		return 0.0, err
@@ -29,9 +28,47 @@ func getDuration(path string) (float64, error) {
 	return duration, nil
 }
 
+func SampleCmd(ctx context.Context, path string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-v", "error",
+		"-n",
+		"-nostdin",
+		"-progress", "pipe:1",
+		"-nostats",
+		"-i", path,
+		"-map_metadata", "0",
+		"-map_chapters", "0",
+		"-sn",
+		"-map", "0:v:0",
+		"-map", "0:a:0",
+		"-map", "0:a:0",
+		"-c:v", "libx264",
+		"-preset", "slow",
+		"-crf", "18",
+		"-pix_fmt", "yuv420p",
+		"-profile:v", "high",
+		"-level", "4.1",
+		"-c:a:0", "libfdk_aac",
+		"-ac:a:0", "2",
+		"-ar:a:0", "48000",
+		"-b:a:0", "256k",
+		"-c:a:1", "libfdk_aac",
+		"-b:a:1", "512k",
+		"-ac:a:1", "6",
+		"-filter:a:0", "acompressor=threshold=-20dB:ratio=3,loudnorm=I=-18:TP=-1.5:LRA=10",
+		"-disposition:a:1", "0",
+		"-metadata:s:a:1", "title=Surround 5.1",
+		"-disposition:a:0", "default",
+		"-metadata:s:a:0", "title=Stereo AAC",
+		"-movflags", "+faststart",
+		"-f", "null", "-",
+	)
+	return cmd
+}
+
 func SampleRendering() {
 	path2 := "/Volumes/SanDisk/raw/tv/The White Lotus (2021–) [imdbid-tt13406094]/Season 03/The White Lotus S03E01.mkv"
-	duration, err := getDuration(path2)
+	duration, err := GetDuration(path2)
 	if err != nil {
 		log.Fatal("Error during ffprobe:", err)
 	}
@@ -45,8 +82,6 @@ func SampleRendering() {
 	if err != nil {
 		log.Fatal(err)
 	}
-
-	var wg sync.WaitGroup
 
 	// in reality, this sample rendering doesn't even need a tracker. The tracker
 	// tracker would be created in the /start endpoint
@@ -72,7 +107,5 @@ func SampleRendering() {
 	if err := dummyCommand.Wait(); err != nil {
 		log.Fatalf("command finished with error: %v", err)
 	}
-
-	wg.Wait()
 
 }

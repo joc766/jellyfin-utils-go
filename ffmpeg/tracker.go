@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
+	"slices"
 	"sync"
-	"time"
+	//"time"
 )
 
+// TODO: we're not even using a queue for this right now! Must use a FIFO queue.
 type ProgressTracker struct {
 	mu          sync.Mutex
 	subscribers map[int]map[chan ProgressState]struct{}
@@ -90,6 +93,10 @@ func (t *ProgressTracker) Update(pid int, state ProgressState) {
 	}
 }
 
+func (t *ProgressTracker) GetPids() []int {
+	return slices.Collect(maps.Keys(t.subscribers))
+}
+
 func ScanProgress(ctx context.Context, r io.Reader, duration float64) chan ProgressState {
 	// this chan does not use a buffer since there should be a single reader happening in the routine running ffmpeg
 	ch := make(chan ProgressState)
@@ -132,7 +139,7 @@ func ScanProgress(ctx context.Context, r io.Reader, duration float64) chan Progr
 				case ch <- currState:
 				}
 				currState = ProgressState{}
-				time.Sleep(time.Millisecond * 50)
+				//time.Sleep(time.Millisecond * 50)
 			}
 		}
 		if err := scanner.Err(); err != nil {
