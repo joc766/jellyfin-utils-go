@@ -10,6 +10,8 @@ import (
 
 type ProgressState struct {
 	Finished       bool
+	Failed         bool
+	ErrMsg         string
 	OutTime        int
 	OutTimeSeconds float64
 	Percent        float64

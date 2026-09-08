@@ -105,6 +105,7 @@ func withCORS(next http.Handler) http.Handler {
 }
 
 // TODO: add database state to send an initial value upon connect instead of waiting for next event.
+// TODO: log stderr
 func main() {
 	tracker := ffmpeg.NewProgressTracker()
 	mux := http.NewServeMux()
@@ -139,15 +140,29 @@ func main() {
 		if err != nil {
 			http.Error(w, fmt.Sprintf("%v", err), http.StatusBadRequest)
 			cancel()
+			cmd.Wait()
 			return
 		}
 
 		go func() {
 			defer cancel()
 			updateStateCh := ffmpeg.ScanProgress(ctx, stdout, duration)
-			for state := range updateStateCh {
+			var state ffmpeg.ProgressState
+			for state = range updateStateCh {
+				if state.Finished {
+					break
+				}
 				tracker.Update(pid, state)
 			}
+			if err = cmd.Wait(); err != nil {
+				state.Failed = true
+				state.ErrMsg = fmt.Sprintf("%v", err)
+			} else {
+				state.Percent = 100.0
+			}
+			// log.Println("FFmpeg has exited")
+			// send the final finished details then remove from tracker (will persist in database/logs)
+			tracker.Update(pid, state)
 			tracker.Remove(pid)
 		}()
 		taskData := map[string]int{

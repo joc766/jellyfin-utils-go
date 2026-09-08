@@ -22,7 +22,7 @@ func GetDuration(path string) (float64, error) {
 	}
 	duration, err := strconv.ParseFloat(strings.TrimSuffix(string(output), "\n"), 64)
 	if err != nil {
-		log.Fatal("error parsing duration float:", err)
+		log.Println("error parsing duration float:", err)
 		return 0.0, err
 	}
 	return duration, nil

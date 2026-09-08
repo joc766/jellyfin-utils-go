@@ -27,11 +27,11 @@ func NewProgressTracker() *ProgressTracker {
 
 func (t *ProgressTracker) Add(pid int) error {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	if _, ok := t.subscribers[pid]; ok {
 		return fmt.Errorf("PID %d already exists", pid)
 	}
 	t.subscribers[pid] = make(map[chan ProgressState]struct{})
-	t.mu.Unlock()
 	return nil
 }
 
@@ -132,9 +132,6 @@ func ScanProgress(ctx context.Context, r io.Reader, duration float64) chan Progr
 				currState.TotalSize = d.TotalSize
 			case FinishedDetails:
 				currState.Finished = d.Finished
-				if currState.Finished {
-					currState.Percent = 100.0
-				}
 				select {
 				case <-ctx.Done():
 					return
