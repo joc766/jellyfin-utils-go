@@ -94,6 +94,8 @@ func (t *ProgressTracker) Update(pid int, state ProgressState) {
 }
 
 func (t *ProgressTracker) GetPids() []int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return slices.Collect(maps.Keys(t.subscribers))
 }
 
