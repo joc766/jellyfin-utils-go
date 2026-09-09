@@ -13,6 +13,7 @@ import (
 )
 
 // TODO: we're not even using a queue for this right now! Must use a FIFO queue.
+// TODO: use a service-owned map of cancel functions to run on server shutdown
 type ProgressTracker struct {
 	mu          sync.Mutex
 	tasks       map[int]ProgressState
@@ -116,6 +117,7 @@ func (t *ProgressTracker) Update(pid int, state ProgressState) {
 	}
 }
 
+// TODO: probably want to return list of all tasks and their finished status instead
 func (t *ProgressTracker) GetActivePids() []int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
