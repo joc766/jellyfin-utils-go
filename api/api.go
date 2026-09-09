@@ -73,7 +73,7 @@ func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
 
 func getTasksHandler(t *ffmpeg.ProgressTracker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		pids := t.GetPids()
+		pids := t.GetActivePids()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Accept", "application/json")
 

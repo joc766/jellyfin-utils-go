@@ -15,12 +15,14 @@ import (
 // TODO: we're not even using a queue for this right now! Must use a FIFO queue.
 type ProgressTracker struct {
 	mu          sync.Mutex
+	tasks       map[int]ProgressState
 	subscribers map[int]map[chan ProgressState]struct{}
 }
 
 func NewProgressTracker() *ProgressTracker {
 	return &ProgressTracker{
 		mu:          sync.Mutex{},
+		tasks:       make(map[int]ProgressState),
 		subscribers: make(map[int]map[chan ProgressState]struct{}),
 	}
 }
@@ -28,18 +30,20 @@ func NewProgressTracker() *ProgressTracker {
 func (t *ProgressTracker) Add(pid int) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, ok := t.subscribers[pid]; ok {
+	if _, ok := t.tasks[pid]; ok {
 		return fmt.Errorf("PID %d already exists", pid)
 	}
+	t.tasks[pid] = ProgressState{}
 	t.subscribers[pid] = make(map[chan ProgressState]struct{})
 	return nil
 }
 
 func (t *ProgressTracker) Remove(pid int) {
+	// only delete subscribers entry, keep tasks for memory
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
 	for ch := range t.subscribers[pid] {
+
 		close(ch)
 	}
 	delete(t.subscribers, pid)
@@ -50,10 +54,22 @@ func (t *ProgressTracker) Subscribe(ctx context.Context, pid int) chan ProgressS
 	defer t.mu.Unlock()
 	// use buffered chan with cap 1 so that a recent state is always available even when reading is slow
 	ch := make(chan ProgressState, 1)
-	if t.subscribers[pid] == nil {
+
+	var latestState ProgressState
+	var ok bool
+	if latestState, ok = t.tasks[pid]; !ok {
 		log.Println("Process not found:", pid)
 		return nil
 	}
+
+	ch <- latestState
+
+	if _, ok = t.subscribers[pid]; !ok {
+		// immediately close if task has completed
+		close(ch)
+		return ch
+	}
+
 	t.subscribers[pid][ch] = struct{}{}
 
 	go func() {
@@ -75,6 +91,13 @@ func (t *ProgressTracker) Update(pid int, state ProgressState) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	t.tasks[pid] = state
+
+	if _, ok := t.subscribers[pid]; !ok {
+		log.Println("Attempted to update finished task.")
+		return
+	}
+
 	for ch := range t.subscribers[pid] {
 		select {
 		case ch <- state:
@@ -93,7 +116,7 @@ func (t *ProgressTracker) Update(pid int, state ProgressState) {
 	}
 }
 
-func (t *ProgressTracker) GetPids() []int {
+func (t *ProgressTracker) GetActivePids() []int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return slices.Collect(maps.Keys(t.subscribers))
