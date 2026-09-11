@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 
 	"github.com/joc766/jellyfin-utils-go/ffmpeg"
 )
@@ -29,8 +33,6 @@ func writeSSE(w http.ResponseWriter, event string, value any) error {
 
 func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
 
 		flusher, ok := w.(http.Flusher)
 		if !ok {
@@ -40,17 +42,21 @@ func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
 
 		// get the process ID specified
 		queryParams := r.URL.Query()
-		pid, err := strconv.Atoi(queryParams.Get("taskID"))
+		taskID, err := strconv.Atoi(queryParams.Get("taskID"))
+
 		if err != nil {
 			http.Error(w, "missing taskID parameter", http.StatusBadRequest)
 			return
 		}
 
-		updates := tracker.Subscribe(r.Context(), pid)
+		updates := tracker.Subscribe(r.Context(), taskID)
 		if updates == nil {
-			http.Error(w, fmt.Sprintf("Process not found: %v", pid), http.StatusBadRequest)
+			http.Error(w, fmt.Sprintf("Task not found: %v", taskID), http.StatusBadRequest)
 			return
 		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
 
 		for {
 			select {
@@ -73,17 +79,17 @@ func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
 
 func getTasksHandler(t *ffmpeg.ProgressTracker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		pids := t.GetActivePids()
+		taskIDs := t.GetTasks()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Accept", "application/json")
 
-		data, err := json.Marshal(pids)
+		data, err := json.Marshal(taskIDs)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-		w.Write(data)
+		_, _ = w.Write(data)
 	}
 }
 
@@ -107,66 +113,29 @@ func withCORS(next http.Handler) http.Handler {
 // TODO: add database state to send an initial value upon connect instead of waiting for next event.
 // TODO: log stderr
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	tracker := ffmpeg.NewProgressTracker()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /progress", progressHandler(tracker))
 	mux.HandleFunc("GET /tasks", getTasksHandler(tracker))
-	mux.HandleFunc("POST /startProgress", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /queue", func(w http.ResponseWriter, r *http.Request) {
 
 		path := "/Users/jackoconnor/Downloads/jellyfin/raw/movie/test/test-small-mkv.mkv"
-		duration, err := ffmpeg.GetDuration(path)
-		if err != nil {
-			http.Error(w, "Failed to get duration", http.StatusInternalServerError)
-			return
-		}
 
-		ctx, cancel := context.WithCancel(context.Background())
-		cmd := ffmpeg.SampleCmd(ctx, path)
-		stdout, err := cmd.StdoutPipe()
+		spec, err := ffmpeg.SampleCmd(path)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
-			cancel()
 			return
 		}
-
-		if err := cmd.Start(); err != nil {
-			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
-			cancel()
-			return
-		}
-
-		pid := cmd.Process.Pid
-		err = tracker.Add(pid)
+		taskID, err := tracker.Add(spec)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("%v", err), http.StatusBadRequest)
-			cancel()
-			cmd.Wait()
+			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
 			return
 		}
 
-		go func() {
-			defer cancel()
-			updateStateCh := ffmpeg.ScanProgress(ctx, stdout, duration)
-			var state ffmpeg.ProgressState
-			for state = range updateStateCh {
-				if state.Finished {
-					break
-				}
-				tracker.Update(pid, state)
-			}
-			if err = cmd.Wait(); err != nil {
-				state.Failed = true
-				state.ErrMsg = fmt.Sprintf("%v", err)
-			} else {
-				state.Percent = 100.0
-			}
-			// log.Println("FFmpeg has exited")
-			// send the final finished details then remove from tracker (will persist in database/logs)
-			tracker.Update(pid, state)
-			tracker.Remove(pid)
-		}()
-		taskData := map[string]int{
-			"taskID": pid,
+		taskData := map[string]ffmpeg.TaskID{
+			"taskID": taskID,
 		}
 		data, err := json.Marshal(taskData)
 		if err != nil {
@@ -174,12 +143,28 @@ func main() {
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-		w.Write(data)
+		_, _ = w.Write(data)
 	})
+
+	if err := tracker.Run(); err != nil {
+		log.Fatal("Tracker has already been started")
+	}
 
 	srv := &http.Server{
 		Addr:    ":8080",
 		Handler: withCORS(mux),
 	}
-	log.Fatal(srv.ListenAndServe())
+
+	go func() {
+		log.Println("Server is running on :8080...")
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("Server forced to shutdown: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("Shutdown signal received, starting graceful termination...")
+
+	tracker.Shutdown()
+	log.Println("Application exited completely and cleanly.")
 }
