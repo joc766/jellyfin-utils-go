@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/joc766/jellyfin-utils-go/ffmpeg"
 )
@@ -121,7 +123,7 @@ func main() {
 	mux.HandleFunc("GET /tasks", getTasksHandler(tracker))
 	mux.HandleFunc("POST /queue", func(w http.ResponseWriter, r *http.Request) {
 
-		path := "/Users/jackoconnor/Downloads/jellyfin/raw/movie/test/test-small-mkv.mkv"
+		path := "/Users/jack/Downloads/test-small-mkv.mkv"
 
 		spec, err := ffmpeg.SampleCmd(path)
 		if err != nil {
@@ -147,24 +149,86 @@ func main() {
 	})
 
 	if err := tracker.Run(); err != nil {
-		log.Fatal("Tracker has already been started")
+		log.Printf("Unable to start tracker: %v", err)
+		return
 	}
 
+	requestCtx, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
 	srv := &http.Server{
 		Addr:    ":8080",
 		Handler: withCORS(mux),
+		BaseContext: func(net.Listener) context.Context {
+			return requestCtx
+		},
 	}
 
+	// Buffer the result so the serving goroutine can exit during shutdown.
+	serveDone := make(chan error, 1)
 	go func() {
 		log.Println("Server is running on :8080...")
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("Server forced to shutdown: %v", err)
-		}
+		serveDone <- srv.ListenAndServe()
 	}()
 
-	<-ctx.Done()
-	log.Println("Shutdown signal received, starting graceful termination...")
+	select {
+	case <-ctx.Done():
+		log.Println("Shutdown signal received, starting graceful termination...")
+	case err := <-serveDone:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("HTTP server failed: %v", err)
+		}
+		serveDone = nil // The serving goroutine has already finished.
+	}
+	stop() // Restore default signal handling so a second signal can force exit.
 
-	tracker.Shutdown()
-	log.Println("Application exited completely and cleanly.")
+	// Use a fresh context: the signal context may already be cancelled.
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelShutdown()
+
+	// Release SSE handlers and notify other handlers that the app is stopping.
+	cancelRequests()
+	httpDone := make(chan error, 1)
+	go func() {
+		httpDone <- srv.Shutdown(shutdownCtx)
+	}()
+	trackerDone := make(chan struct{})
+	go func() {
+		tracker.Shutdown()
+		close(trackerDone)
+	}()
+
+	// HTTP draining and tracker cleanup must overlap: SSE requests may be
+	// waiting for tracker updates, and tracker cleanup must not block HTTP's
+	// shutdown deadline. Nil channels disable completed cases.
+	graceful := true
+	for httpDone != nil || trackerDone != nil || serveDone != nil {
+		select {
+		case err := <-httpDone:
+			httpDone = nil
+			if err != nil {
+				graceful = false
+				log.Printf("HTTP shutdown failed: %v", err)
+				if err := srv.Close(); err != nil {
+					log.Printf("Unable to close HTTP connections: %v", err)
+				}
+			}
+		case <-trackerDone:
+			trackerDone = nil
+		case err := <-serveDone:
+			serveDone = nil
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("HTTP server stopped with an error: %v", err)
+			}
+		case <-shutdownCtx.Done():
+			log.Printf("Shutdown deadline exceeded (HTTP pending: %t, tracker pending: %t); forcing exit", httpDone != nil, trackerDone != nil)
+			if err := srv.Close(); err != nil {
+				log.Printf("Unable to close HTTP connections: %v", err)
+			}
+			return
+		}
+	}
+
+	if graceful {
+		log.Println("HTTP server and tracker shut down cleanly.")
+	}
 }
