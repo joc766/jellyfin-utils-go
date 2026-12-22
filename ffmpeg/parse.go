@@ -2,22 +2,28 @@
 package ffmpeg
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
 )
 
 type ProgressState struct {
-	Finished       bool
-	Failed         bool
-	ErrMsg         string
-	OutTime        int
-	OutTimeSeconds float64
-	Percent        float64
-	Duration       float64
-	TotalSize      int64
-	Speed          string
+	Finished               bool
+	Failed                 bool
+	ErrMsg                 string
+	OutTime                int
+	OutTimeSeconds         float64
+	Percent                float64
+	Duration               float64
+	TotalSize              int64
+	Speed                  string
+	EncodePass             int     `json:",omitempty"`
+	TransferBytesPerSecond float64 `json:",omitempty"`
+	TransferTotalBytes     int64   `json:",omitempty"`
+	TransferPhase          string  `json:",omitempty"`
 }
 
 type OutTimeDetails struct {
@@ -90,7 +96,7 @@ var patterns []patternMatcher = []patternMatcher{
 	},
 	{
 		name:  "speed",
-		re:    regexp.MustCompile(`^speed=\s*(\d+\.\d+)x$`),
+		re:    regexp.MustCompile(`^speed=\s*(\d+(?:\.\d+)?)x$`),
 		parse: parseSpeed,
 	},
 	{
@@ -103,6 +109,39 @@ var patterns []patternMatcher = []patternMatcher{
 		re:    regexp.MustCompile(`^progress=(.+)$`),
 		parse: parseProgress,
 	},
+}
+
+// ScanProgress reads FFmpeg's -progress blocks. Only process exit confirms success.
+func ScanProgress(r io.Reader, duration float64, emit func(ProgressState)) error {
+	s := ProgressState{Duration: duration}
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		for _, p := range patterns {
+			match := p.re.FindStringSubmatch(scanner.Text())
+			if match == nil {
+				continue
+			}
+			detail, err := p.parse(match)
+			if err != nil {
+				continue
+			}
+			switch d := detail.(type) {
+			case SpeedDetails:
+				s.Speed = d.Speed
+			case SizeDetails:
+				s.TotalSize = d.TotalSize
+			case OutTimeDetails:
+				s.OutTime, s.OutTimeSeconds = d.OutTime, d.OutTimeSeconds
+				if duration > 0 {
+					s.Percent = min(100, 100*d.OutTimeSeconds/duration)
+				}
+			case FinishedDetails:
+				emit(s)
+			}
+			break
+		}
+	}
+	return scanner.Err()
 }
 
 func formatSigDigits(val string, digits int) (string, error) {

@@ -1,76 +1,46 @@
-package omdb_test
+package omdb
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
-
-	"github.com/joc766/jellyfin-utils-go/omdb"
 )
 
-const apiKey = "dea1906d"
-
-func TestGetTitle(t *testing.T) {
-	tests := []struct {
-		name string // description of this test case
-		// Named input parameters for target function.
-		imdbID  string
-		want    omdb.OmdbData
-		wantErr bool
-	}{
-		{
-			name:   "Test #1",
-			imdbID: "tt1375666",
-			want: omdb.OmdbData{
-				Title:  "Inception",
-				Year:   "2010",
-				ImdbID: "tt1375666",
-			},
-			wantErr: false,
-		},
+func TestSearch(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("apikey") != "local+key" {
+			t.Error("key not encoded")
+		}
+		switch {
+		case q.Get("s") == "A & B" && q.Get("type") == "movie":
+			fmt.Fprint(w, `{"Response":"True","Search":[{"Title":"A: B/C","Year":"2000","imdbID":"tt0123456","Type":"movie"}]}`)
+		case q.Get("i") == "tt1375666":
+			fmt.Fprint(w, `{"Title":"Inception","Year":"2010","imdbID":"tt1375666","Type":"movie","Response":"True"}`)
+		default:
+			http.Error(w, "local+key", 401)
+		}
+	}))
+	defer s.Close()
+	for query, want := range map[string]string{"A & B": "A- B-C (2000) [imdbid-tt0123456]", "tt1375666": "Inception (2010) [imdbid-tt1375666]"} {
+		got, err := search(t.Context(), query, "movie", "local+key", s.URL)
+		if err != nil || len(got) != 1 || got[0].FormatFullTitle() != want {
+			t.Fatal(got, err)
+		}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, gotErr := omdb.GetTitle(tt.imdbID, apiKey)
-			if gotErr != nil {
-				if !tt.wantErr {
-					t.Errorf("GetTitle() failed: %v", gotErr)
-				}
-				return
-			}
-			if tt.wantErr {
-				t.Fatal("GetTitle() succeeded unexpectedly")
-			}
-			if got != tt.want {
-				t.Errorf("GetTitle() = %v, want %v", got, tt.want)
-			}
-		})
+	for _, q := range []string{"unknown", "tt1375666"} {
+		_, err := search(t.Context(), q, "series", "local+key", s.URL)
+		if err == nil || strings.Contains(err.Error(), "local+key") {
+			t.Fatal(err)
+		}
 	}
 }
 
-func TestOmdbData_FormatFullTitle(t *testing.T) {
-	tests := []struct {
-		name string // description of this test case
-		// Named input parameters for receiver constructor.
-		imdbID string
-		apiKey string
-		want   string
-	}{
-		{
-			name:   "Test #1",
-			imdbID: "tt1375666",
-			apiKey: apiKey,
-			want:   "Inception (2010) [imdbid-tt1375666]",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			o, err := omdb.GetTitle(tt.imdbID, tt.apiKey)
-			if err != nil {
-				t.Fatalf("could not construct receiver type: %v", err)
-			}
-			got := o.FormatFullTitle()
-			if got != tt.want {
-				t.Errorf("FormatFullTitle() = %v, want %v", got, tt.want)
-			}
-		})
+func TestFormatFullTitle(t *testing.T) {
+	m := OmdbData{Title: "Example", Year: "2020–2023", Type: "series", ImdbID: "tt0123456"}
+	if got := m.FormatFullTitle(); got != "Example (2020–2023) [imdbid-tt0123456]" {
+		t.Fatal(got)
 	}
 }
