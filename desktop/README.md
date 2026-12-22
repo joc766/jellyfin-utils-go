@@ -2,6 +2,30 @@
 
 Start with an Apple Silicon macOS client in Rust and Rune. Keep the mobile web app and CLI usable throughout. The first build should answer two questions: can I inspect a title and follow a job started on my phone, and can I seek through an encode on either drive without downloading the whole file?
 
+## First iteration
+
+From this directory on macOS:
+
+```sh
+cargo run --locked -p media-desktop
+MEDIA_MANAGER_URL=http://127.0.0.1:8081 cargo run --locked -p media-desktop
+```
+
+The first command connects to the Mac mini; the second shows how to select an isolated server. Library reads Movies and TV Shows from the selected location and displays both locations in the inspector. Use **Raw** and **Compressed** to filter, choose a sample position, then press **Play 12s** for the copy you want. Queue shows current work and paginated history; it follows the running job and periodically reconciles with the server.
+
+This iteration keeps job controls, transfers, encodes, disc workflows, editing, settings and cleanup in **Open web app**. It also defers artwork, storage totals, local-only and not-on-Jellyfin filters, VMAF presentation, Raw video and audio review, multi-file comparison, notifications, and packaging. The typed HTTP client is shared across views, so workflow-specific requests can be added without changing how the app connects. The inspector already carries side, path, revision and provenance for future playback comparisons, file actions and replacement previews.
+
+```sh
+cargo test --locked
+cargo run --locked -p media-desktop -- --scene library --snap /path/to/library.png
+cargo run --locked -p media-desktop -- --scene queue --snap /path/to/queue.png
+MEDIA_MANAGER_URL=http://jacks-mac-mini:8080 cargo test --locked -p media-client --test contract live_library_queue_and_ranges -- --ignored --nocapture
+```
+
+The two screenshot scenes use offline fixtures. The integration check makes only reads, including a one-byte seek test for an available compressed movie on each side.
+
+For a native playback smoke test, set `MEDIA_MANAGER_TEST_VIDEO` to a revisioned `/api/v1/media/play` URL for a movie longer than one minute and run `cargo run --locked -p media-desktop --example playback_probe`. This opens a real macOS window, seeks to 25%, checks pause/resume, and checks the presented video frame at the 12-second cutoff. Run once per location.
+
 ## Architecture
 
 ```text
