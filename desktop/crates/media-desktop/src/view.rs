@@ -331,24 +331,22 @@ fn job_row(s: &State, job: &Job) -> El {
             .child(muted(if kind == Kind::Tv { "TV" } else { "Film" }))
     };
     let title_el = if let Some((target_title, side, target_kind)) = s.job_target(job) {
-        interactive(
-            el().key(format!("job-title-{}", job.id))
-                .role("button")
-                .label(format!("Open {title}"))
-                .focusable(true)
-                .min_w(0.0)
-                .items_center()
-                .radius(4.0)
-                .on_press(move |s: &mut State| {
-                    s.open_job_title(target_title.clone(), side, target_kind);
-                })
-                .child(
-                    text(title.clone())
-                        .font(type_::BODY)
-                        .color(tok::accent(0, true))
-                        .truncate(),
-                ),
-        )
+        el().key(format!("job-title-{}", job.id))
+            .role("button")
+            .label(format!("Open {title}"))
+            .focusable(true)
+            .min_w(0.0)
+            .items_center()
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| {
+                s.open_job_title(target_title.clone(), side, target_kind);
+            })
+            .child(
+                text(title.clone())
+                    .font(type_::BODY)
+                    .color(tok::accent(0, true))
+                    .truncate(),
+            )
     } else {
         body(title.clone())
     };
