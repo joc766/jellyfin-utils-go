@@ -1,0 +1,140 @@
+    <div id="discMode" class="row" hidden>
+      <strong id="discHeading">Rip a disc</strong>
+      <button id="toggleManual" type="button">Individual commands</button>
+    </div>
+    <form id="guided" hidden>
+      <fieldset id="scanOptions" disabled>
+        <label>Input<select id="discInput"><option value="replay">Recorded example</option><option value="live" disabled>Server optical drive</option></select></label>
+        <p id="modeHelp"></p>
+        <div class="row">
+          <button type="button" class="primary" id="scanDisc">Scan disc</button>
+          <button type="button" id="ejectDisc" hidden>Eject disc</button>
+          <button type="button" id="openTray" hidden>Open empty tray</button>
+        </div>
+        <div id="drives" hidden></div>
+      </fieldset>
+      <div id="operation" hidden>
+        <strong id="operationName"></strong>
+        <progress max="100" id="operationBar" aria-label="Disc job progress"></progress>
+        <div class="timing" id="operationTiming"></div>
+        <div class="row"><span id="operationText"></span><button type="button" id="stopDisc">Cancel</button></div>
+      </div>
+      <p id="discNotice" role="status"></p>
+      <button type="button" id="moreTitles" hidden>Choose more titles</button>
+      <fieldset id="selection" hidden disabled>
+        <h2 id="discName"></h2>
+        <p id="discDetails"></p>
+        <div class="row" id="selectTools">
+          <button type="button" id="longest">Longest only</button>
+          <button type="button" id="all">Select all</button>
+          <button type="button" id="none">Clear</button>
+        </div>
+        <div id="titles" role="group" aria-label="Disc titles"></div>
+        <h3>Rip order</h3>
+        <p id="selectedCount" aria-live="polite"></p>
+        <div id="ripOrder" role="group" aria-label="Rip order"></div>
+        <div class="grid">
+          <label>Library<select id="library"><option value="movie">Movies</option><option value="tv">TV shows</option></select></label>
+          <label>Disc type<select id="discType" required><option value="">Choose type…</option><option value="dvd">DVD</option><option value="bd">Blu-ray</option></select></label>
+        </div>
+        <fieldset id="metadata">
+          <label for="lookup">Match on OMDb to organize titles</label>
+          <div class="row"><input id="lookup" placeholder="Title or IMDb ID"><button id="search" type="button">Search</button></div>
+          <p id="lookupStatus" role="status"></p>
+          <div id="matches"></div>
+          <div id="matchBox" hidden>
+            <div class="row"><strong id="matchName"></strong><button type="button" id="unmatch">Remove</button></div>
+          </div>
+        </fieldset>
+        <fieldset id="tvDisc" hidden disabled>
+          <label id="tvFolderBox">Show folder<input id="tvFolder" required></label>
+          <div class="grid">
+            <label>Save to<select id="discModeChoice"><option value="new">New disc folder</option><option value="existing">Use existing folder</option></select></label>
+            <label>Disc number<input id="discNumber" type="number" min="1" max="999" required></label>
+          </div>
+          <small>Use the suggested free number or enter the one on the box. Episode numbers are set when you organize.</small>
+          <p id="discStatus" role="status"></p>
+          <button id="suggestDisc" class="link" type="button">Check next free number</button>
+        </fieldset>
+        <label>Destination folder<input id="destination" required></label>
+        <small id="finalFolder"></small>
+        <p id="numberedPreview"></p>
+        <div class="row">
+          <button type="button" id="ripPreview">Preview</button>
+          <button class="primary" id="ripSelected">Queue rip</button>
+        </div>
+        <pre id="ripCommands" hidden></pre>
+      </fieldset>
+    </form>
+    <form id="controls">
+      <fieldset id="video">
+        <button type="button" id="browse">Browse raw movies</button>
+        <div hidden id="picker"></div>
+        <label for="input">Input file · relative to the media root</label>
+        <div class="row"><input id="input" required placeholder="raw/movie/Title/movie.mkv"><button type="button" id="probe">Inspect</button></div>
+        <p id="media">Inspect to see video details and choose a soundtrack.</p>
+      </fieldset>
+      <fieldset id="mkv" disabled hidden>
+        <div class="grid">
+          <label>Operation<select id="action"><option value="drives">Find drives</option><option value="info">Scan titles</option><option value="rip">Rip to MKV</option></select></label>
+          <label>Drive number<input type="number" id="drive" value="0" min="0" max="15" required></label>
+        </div>
+        <label id="titleBox">Title number<input id="title" type="number" min="0" placeholder="All titles"></label>
+        <label class="check"><input id="replay" type="checkbox" checked disabled>Replay recorded log</label>
+        <p id="safety"></p>
+      </fieldset>
+      <label id="outputBox"><span id="outLabel">Output file · MP4</span><input id="output" required placeholder="compressed/movie/Title/movie.mp4"></label>
+      <div id="encodeTagBox" hidden>
+        <label>Version tag (optional)<input id="encodeTag" maxlength="100" placeholder="e.g. 10 Mbps Grain" aria-describedby="encodeTagHelp"></label>
+        <small id="encodeTagHelp">Adds a suffix to the output filename and labels this version in the Library.</small>
+        <small id="taggedOutput" hidden></small>
+      </div>
+      <div class="grid">
+        <label id="sourceBox">Source<select id="source"><option value="dvd">DVD</option><option value="bd">Blu-ray</option></select></label>
+        <label id="heightBox">Output height · px<input id="height" type="number" min="2" max="2160" step="2" placeholder="Source height" list="heights"><datalist id="heights"><option>480</option><option>576</option><option>720</option><option>1080</option><option>2160</option></datalist></label>
+      </div>
+      <fieldset id="settings">
+        <div class="grid">
+          <label>Encoding mode<select id="rateControl">
+            <option value="crf">CRF · constant quality</option>
+            <option value="two-pass">Two-pass · target bitrate</option>
+          </select></label>
+          <label id="crfBox">CRF · lower is higher quality<input id="crf" type="number" min="1" max="51" placeholder="20"></label>
+          <label id="bitrateBox" hidden>Target video bitrate · Mb/s<input id="videoMbps" type="number" inputmode="decimal" min="0.1" max="100" step="0.001" required disabled aria-describedby="bitrateHelp"></label>
+        </div>
+        <p hidden id="bitrateHelp"></p>
+        <div class="grid">
+          <label>x264 preset<select id="preset"></select></label>
+          <label>Tune<select id="tune"><option value="">None</option></select></label>
+          <label>Deinterlace<select id="deinterlace"><option value="auto">Auto · source flags</option><option value="off">Off</option><option value="yadif">Force YADIF</option><option value="bwdif">Force BWDIF</option><option value="ivtc">Inverse telecine · NTSC film</option></select></label>
+          <label>Field order<select id="parity"><option value="auto">Automatic</option><option value="tff">Top first</option><option value="bff">Bottom first</option></select></label>
+        </div>
+        <fieldset id="audioPicker">
+          <legend>Audio tracks</legend>
+          <p id="audioSummary">Inspect the source to choose audio tracks.</p>
+          <div id="audioChoices" hidden>
+            <label>Audio output<select id="audioOutput">
+              <option value="selected">Selected tracks as AAC</option>
+              <option value="stereo">Stereo AAC only</option>
+              <option value="copy">Stereo AAC + original track</option>
+              <option value="surround">Stereo AAC + 5.1 AAC</option>
+              <option value="none">No audio</option>
+            </select></label>
+            <div class="row wrap">
+              <label class="check"><input id="hideForeignAudio" type="checkbox">Hide tracks tagged non-English</label>
+              <label>Sample position<select id="audioPosition"><option value="0">Start</option><option>10%</option><option>25%</option><option>50%</option><option>75%</option><option>90%</option></select></label>
+            </div>
+            <div id="audioTracks"></div>
+            <div id="audioSample" hidden>
+              <p id="sampleStatus" role="status"></p>
+              <audio id="samplePlayer" controls preload="none"></audio>
+              <button id="stopSample" class="link" type="button">Close sample</button>
+            </div>
+          </div>
+        </fieldset>
+        <label class="check"><input type="checkbox" id="level">Constrain to H.264 High Level 4.1</label>
+        <div class="row"><label class="check"><input type="checkbox" id="crop">Detect black bars</label><label class="check"><input type="checkbox" id="overwrite">Replace existing MP4</label></div>
+      </fieldset>
+      <div class="row"><button type="button" id="preview">Preview command</button><button class="primary" id="queue" disabled>Queue encode</button></div>
+      <p role="status" id="notice"></p><pre hidden id="cmd"></pre>
+    </form>

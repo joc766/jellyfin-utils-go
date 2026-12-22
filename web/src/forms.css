@@ -1,0 +1,71 @@
+.workflow {max-width:800px;margin-inline:auto}
+.workflow fieldset {padding:0;min-width:0;border:0;margin:0}
+.workflow :is(.row,.check,.orderRow) {display:flex;align-items:center;justify-content:space-between;gap:10px}
+.workflow .grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:14px}
+.workflow label {display:block;font-weight:550;font-size:14px;margin-bottom:16px;min-width:0}
+.workflow :is(input:not([type=checkbox]),select) {
+  margin-top:6px;width:100%;height:44px;border:1px solid #38434f;
+  border-radius:9px;font-size:16px;font-weight:420;background:#101519;padding:8px 10px;
+}
+.workflow :is(.row,.previewActions) input {margin:0}
+.workflow .row input:not([type=checkbox]) {flex:1;width:0}
+.workflow .row button {overflow-wrap:normal}
+.workflow input[type=checkbox] {width:19px;height:19px;margin:0;flex:none}
+.workflow .check {justify-content:start;padding:7px 0;font-size:14px}
+.workflow #audioPicker {border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:16px}
+.workflow #audioPicker legend {padding:0 5px;font-weight:620}
+.workflow #audioChoices label {margin:0}
+.workflow #audioOutput {margin-bottom:10px}
+.workflow #audioChoices .row {align-items:end;margin-bottom:10px}
+.workflow .audio-track {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--border)}
+.workflow .audio-track label {display:flex;align-items:center;gap:8px;overflow-wrap:anywhere}
+.workflow .audio-track input[type=radio] {width:19px;height:19px;margin:0;flex:none}
+.workflow #audioSample audio {display:block;width:100%;max-width:360px}
+.workflow .row .primary {flex:1}
+.workflow #discMode {margin-bottom:18px}
+.workflow :is(#operation,#metadata,details,#picker) {
+  padding:16px;border:1px solid var(--border);background:#12181e;border-radius:12px;margin:16px 0;
+}
+.workflow summary {font-size:14px;font-weight:570;cursor:pointer}
+.workflow summary::before {content:'＋';margin-right:8px;color:var(--mint)}
+.workflow details[open] summary::before {content:'−'}
+.workflow details[open] summary {margin-bottom:16px}
+.preferences fieldset {margin-block:20px}
+.preferences fieldset h2 {margin-top:18px}
+.workflow :is(#testResult,#modeHelp,#selectedCount,#media) {font-size:13px}
+.workflow :is(#picker,#matches,#titles,#ripOrder) {max-height:340px;overflow:auto}
+.workflow :is(#picker,#matches,#drives) button {width:100%;text-align:left;justify-content:start;overflow-wrap:anywhere;margin-top:6px}
+.workflow #browse {margin-bottom:14px}
+.workflow #bitrateHelp {font-size:13px;margin:-4px 0 16px;color:var(--sub)}
+.workflow #selection {border-top:1px solid var(--border);padding-top:20px;margin-top:20px}
+.workflow :is(#selectTools,.previewActions) {justify-content:start;flex-wrap:wrap;gap:7px}
+.workflow #selectTools button {padding:8px 11px;font-size:13px}
+.workflow :is(#titles,#ripOrder):not(:empty) {border:1px solid #36404a;border-radius:10px;margin:14px 0 20px}
+.workflow #titles label {display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;padding:12px;margin:0;cursor:pointer;overflow-wrap:anywhere}
+.workflow #titles label+label,.workflow .orderRow+.orderRow {border-top:1px solid var(--border)}
+.workflow #titles label:has(:checked) {background:#1a3534;color:var(--mint)}
+.workflow #titles small span {color:var(--mint)}
+.workflow :is(#matchBox,#operation) {margin-top:16px}
+.workflow #tvDisc {margin-bottom:14px}
+.workflow #finalFolder {color:var(--mint);overflow-wrap:anywhere}
+.workflow .orderRow {padding:6px 10px;gap:6px}
+.workflow .orderRow strong {flex:1;font-size:14px;min-width:0;padding:6px 0}
+.workflow .orderRow[draggable=true] {cursor:grab}
+.workflow .grip {font-size:21px;color:var(--sub)}
+.workflow .move {padding:6px;min-width:40px;font-size:18px}
+.workflow .above {box-shadow:inset 0 3px var(--mint)}
+.workflow .below {box-shadow:inset 0 -3px var(--mint)}
+.workflow progress {margin:14px 0}
+.workflow #operationText,.timing {font-size:13px}
+.workflow :is(#notice,#discNotice) {white-space:pre-wrap}
+.workflow p:empty {display:none}
+pre {white-space:pre-wrap;overflow-wrap:anywhere;background:#101519;border-radius:10px;padding:14px;font:13px/1.6 ui-monospace,monospace}
+@media(max-width:600px) {
+  .workflow .grid {grid-template-columns:1fr}
+  .workflow .row {gap:7px}
+  .workflow button {padding-inline:10px;font-size:13px}
+  .workflow #titles label {grid-template-columns:auto 1fr}
+  .workflow #titles b {grid-column:2}
+  .workflow :is(#matchName,#operationText) {min-width:0}
+  .workflow :is(#ripSelected,#queue,#preview) {flex-basis:45%}
+}
