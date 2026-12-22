@@ -101,7 +101,7 @@ pub fn app(s: &State, _: &mut Cx<State>) -> El {
             s.queue_open,
             |s| {
                 s.queue_open = true;
-                s.close_inspection();
+                s.close_inspections();
                 s.refresh_jobs();
             },
         ))
@@ -117,7 +117,7 @@ pub fn app(s: &State, _: &mut Cx<State>) -> El {
     } else if let Some(preview) = &s.preview {
         crate::project::player(preview)
     } else if let Some(project) = &s.project {
-        if let Some(info) = &s.inspection {
+        if let Some(info) = s.active_inspection() {
             row()
                 .grow(1.0)
                 .min_h(0.0)

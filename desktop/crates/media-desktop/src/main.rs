@@ -20,24 +20,97 @@ fn main() {
             ("project", State::fixture_project),
             ("file-info", |state| {
                 state.fixture_project();
-                if let Some(file) = state
+                let first = state
                     .detail
                     .value
                     .as_ref()
-                    .and_then(|detail| detail.files.first())
-                    .and_then(|file| file.local.clone())
-                {
+                    .and_then(|detail| detail.files.first());
+                let remote = first.and_then(|file| file.remote.clone());
+                let local = first.and_then(|file| file.local.clone());
+                if let Some(remote) = remote {
+                    state.inspect(
+                        "Main feature · CRF 18".into(),
+                        media_client::Side::Remote,
+                        remote,
+                    );
+                }
+                if let Some(local) = local {
                     state.inspect(
                         "Main feature · CRF 18".into(),
                         media_client::Side::Local,
-                        file,
+                        local,
                     );
+                }
+                for info in &mut state.inspections {
+                    let mut details = fixture_details();
+                    details.revision = info.copy.revision.clone();
+                    info.details.value = Some(details);
                 }
             }),
             ("queue", |state| state.fixture(true)),
         ],
         ..AppSpec::new("Media Manager", (1280.0, 800.0), State::new, view::app)
     });
+}
+
+fn fixture_details() -> media_client::FileInfo {
+    use media_client::{FileInfo, Format, Probe, Stream, StreamTags};
+    FileInfo {
+        revision: String::new(),
+        probe_error: None,
+        encoding: None,
+        probe: Some(Probe {
+            format: Some(Format {
+                format_name: Some("mov,mp4,m4a,3gp,3g2,mj2".into()),
+                duration: Some("4800".into()),
+                bit_rate: Some("11780000".into()),
+            }),
+            streams: vec![
+                Stream {
+                    index: 0,
+                    codec_type: "video".into(),
+                    codec_name: Some("h264".into()),
+                    width: Some(1920),
+                    height: Some(1080),
+                    channels: None,
+                    channel_layout: None,
+                    bit_rate: Some("10000000".into()),
+                    sample_rate: None,
+                    tags: None,
+                },
+                Stream {
+                    index: 1,
+                    codec_type: "audio".into(),
+                    codec_name: Some("aac".into()),
+                    width: None,
+                    height: None,
+                    channels: Some(2),
+                    channel_layout: Some("stereo".into()),
+                    bit_rate: Some("256700".into()),
+                    sample_rate: Some("48000".into()),
+                    tags: Some(StreamTags {
+                        language: Some("eng".into()),
+                        title: None,
+                    }),
+                },
+                Stream {
+                    index: 2,
+                    codec_type: "audio".into(),
+                    codec_name: Some("dts".into()),
+                    width: None,
+                    height: None,
+                    channels: Some(6),
+                    channel_layout: Some("5.1(side)".into()),
+                    bit_rate: Some("1540000".into()),
+                    sample_rate: Some("48000".into()),
+                    tags: Some(StreamTags {
+                        language: Some("eng".into()),
+                        title: None,
+                    }),
+                },
+            ],
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -106,17 +179,27 @@ mod tests {
         };
         let mut app = Runtime::new(state, view::app, (1000.0, 760.0), env);
         app.frame(0.0);
+        let path = "compressed/movie/Example Movie/Example Movie - CRF 18.mp4";
         click(&mut app, "info-local");
-        let info = app.state.inspection.as_ref().unwrap();
+        let info = app.state.active_inspection().unwrap();
         assert_eq!(info.side, Side::Local);
         assert_eq!(info.copy.revision, "demo");
+        click(&mut app, "info-remote");
+        assert_eq!(app.state.inspections.len(), 2);
+        assert_eq!(app.state.active_inspection().unwrap().side, Side::Remote);
+        click(&mut app, &format!("inspect-tab-Local-{path}"));
+        assert_eq!(app.state.active_inspection().unwrap().side, Side::Local);
         click(&mut app, "close-file-info");
-        assert!(app.state.inspection.is_none());
+        assert_eq!(app.state.inspections.len(), 1);
+        assert_eq!(app.state.active_inspection().unwrap().side, Side::Remote);
         assert!(app.state.project.is_some());
+        click(&mut app, &format!("inspect-close-Jellyfin-{path}"));
+        assert!(app.state.inspections.is_empty());
+        assert!(app.state.active_inspection().is_none());
         click(&mut app, "info-local");
-        assert!(app.state.inspection.is_some());
+        assert_eq!(app.state.inspections.len(), 1);
         click(&mut app, "back-library");
-        assert!(app.state.inspection.is_none());
+        assert!(app.state.inspections.is_empty());
         assert!(app.state.project.is_none());
     }
 

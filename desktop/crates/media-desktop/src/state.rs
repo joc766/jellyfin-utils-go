@@ -62,10 +62,13 @@ pub struct Project {
 }
 
 pub struct Inspection {
+    pub key: String,
     pub label: String,
     pub side: Side,
     pub copy: FileCopy,
     pub details: Load<FileInfo>,
+    request: Option<JoinHandle<()>>,
+    generation: u64,
 }
 
 enum Update {
@@ -74,7 +77,7 @@ enum Update {
     Missing(u64, Result<HashMap<String, MissingCopies>>),
     Detail(u64, Result<Detail>),
     Artwork(u64, Option<Pixels>, Option<Pixels>),
-    Inspection(u64, Result<FileInfo>),
+    Inspection(String, u64, Result<FileInfo>),
     Jobs(u64, Result<JobPage>),
     JobChange(Result<()>, Result<JobPage>),
     Poster(Side, u64, String, Option<Pixels>),
@@ -100,7 +103,8 @@ pub struct State {
     pub missing: Load<HashMap<String, MissingCopies>>,
     pub project: Option<Project>,
     pub detail: Load<Detail>,
-    pub inspection: Option<Inspection>,
+    pub inspections: Vec<Inspection>,
+    pub active_inspection: Option<String>,
     pub jobs: Load<JobPage>,
     pub queue_busy: bool,
     pub queue_error: Option<String>,
@@ -117,11 +121,9 @@ pub struct State {
     missing_request: Option<JoinHandle<()>>,
     detail_request: Option<JoinHandle<()>>,
     artwork_request: Option<JoinHandle<()>>,
-    inspection_request: Option<JoinHandle<()>>,
     title_generation: u64,
     detail_generation: u64,
     artwork_generation: u64,
-    inspection_generation: u64,
     job_generation: u64,
     job_request: Option<JoinHandle<()>>,
     watched: Option<(u64, JoinHandle<()>)>,
@@ -150,7 +152,8 @@ impl State {
             missing: Load::default(),
             project: None,
             detail: Load::default(),
-            inspection: None,
+            inspections: Vec::new(),
+            active_inspection: None,
             jobs: Load::default(),
             queue_busy: false,
             queue_error: None,
@@ -167,11 +170,9 @@ impl State {
             missing_request: None,
             detail_request: None,
             artwork_request: None,
-            inspection_request: None,
             title_generation: 0,
             detail_generation: 0,
             artwork_generation: 0,
-            inspection_generation: 0,
             job_generation: 0,
             job_request: None,
             watched: None,
@@ -322,7 +323,7 @@ impl State {
     }
 
     pub fn close_project(&mut self) {
-        self.close_inspection();
+        self.close_inspections();
         self.project = None;
         self.detail = Load::default();
         self.artwork_generation += 1;
@@ -367,42 +368,110 @@ impl State {
         self.refresh_library();
     }
 
-    pub fn close_inspection(&mut self) {
-        self.inspection = None;
+    pub fn active_inspection(&self) -> Option<&Inspection> {
+        let key = self.active_inspection.as_deref()?;
+        self.inspections.iter().find(|info| info.key == key)
+    }
+
+    pub fn close_inspections(&mut self) {
         self.preview = None;
-        self.inspection_generation += 1;
-        if let Some(task) = self.inspection_request.take() {
+        for info in &mut self.inspections {
+            if let Some(task) = info.request.take() {
+                task.abort();
+            }
+        }
+        self.inspections.clear();
+        self.active_inspection = None;
+    }
+
+    pub fn close_active_inspection(&mut self) {
+        if let Some(key) = self.active_inspection.clone() {
+            self.close_inspection(&key);
+        }
+    }
+
+    pub fn close_inspection(&mut self, key: &str) {
+        let Some(index) = self.inspections.iter().position(|info| info.key == key) else {
+            return;
+        };
+        if let Some(task) = self.inspections[index].request.take() {
             task.abort();
+        }
+        self.inspections.remove(index);
+        if self.active_inspection.as_deref() == Some(key) {
+            self.active_inspection = self
+                .inspections
+                .get(index)
+                .or_else(|| self.inspections.last())
+                .map(|info| info.key.clone());
+        }
+    }
+
+    pub fn select_inspection(&mut self, key: String) {
+        if self.inspections.iter().any(|info| info.key == key) {
+            self.active_inspection = Some(key);
         }
     }
 
     pub fn inspect(&mut self, label: String, side: Side, copy: FileCopy) {
-        self.close_inspection();
-        self.inspection = Some(Inspection {
+        let key = format!("{side}:{}", copy.path);
+        if let Some(info) = self.inspections.iter_mut().find(|info| info.key == key) {
+            self.active_inspection = Some(key.clone());
+            let changed = info.copy.revision != copy.revision;
+            info.label = label;
+            info.copy = copy;
+            if changed {
+                info.details = Load::default();
+            }
+            if changed || info.details.value.is_none() {
+                self.load_inspection(&key, false);
+            }
+            return;
+        }
+        self.inspections.push(Inspection {
+            key: key.clone(),
             label,
             side,
             copy,
             details: Load::default(),
+            request: None,
+            generation: 0,
         });
-        self.load_inspection(false);
+        self.active_inspection = Some(key.clone());
+        self.load_inspection(&key, false);
     }
 
-    pub fn load_inspection(&mut self, refresh: bool) {
-        let Some(info) = self.inspection.as_ref().filter(|info| info.copy.is_video()) else {
+    pub fn reload_active_inspection(&mut self, refresh: bool) {
+        if let Some(key) = self.active_inspection.clone() {
+            self.load_inspection(&key, refresh);
+        }
+    }
+
+    pub fn load_inspection(&mut self, key: &str, refresh: bool) {
+        let Some(index) = self.inspections.iter().position(|info| info.key == key) else {
             return;
         };
-        let (side, copy) = (info.side, info.copy.clone());
-        self.inspection_generation += 1;
-        let generation = self.inspection_generation;
-        if let Some(request) = self.inspection_request.take() {
+        if !self.inspections[index].copy.is_video() {
+            return;
+        }
+        if let Some(request) = self.inspections[index].request.take() {
             request.abort();
         }
-        self.inspection_request = self.spawn_request(move |client| async move {
-            Update::Inspection(generation, client.file_info(side, &copy, refresh).await)
+        self.inspections[index].generation += 1;
+        let generation = self.inspections[index].generation;
+        let side = self.inspections[index].side;
+        let copy = self.inspections[index].copy.clone();
+        let key = key.to_owned();
+        let request = self.spawn_request(move |client| async move {
+            Update::Inspection(
+                key,
+                generation,
+                client.file_info(side, &copy, refresh).await,
+            )
         });
-        if self.inspection_request.is_some()
-            && let Some(info) = &mut self.inspection
-        {
+        let info = &mut self.inspections[index];
+        info.request = request;
+        if info.request.is_some() {
             info.details.start();
         }
     }
@@ -578,11 +647,13 @@ impl State {
                         project.thumb = thumb;
                     }
                 }
-                Update::Inspection(generation, result)
-                    if generation == self.inspection_generation =>
-                {
-                    if let Some(inspection) = &mut self.inspection {
-                        inspection.details.finish(result);
+                Update::Inspection(key, generation, result) => {
+                    if let Some(info) = self
+                        .inspections
+                        .iter_mut()
+                        .find(|info| info.key == key && info.generation == generation)
+                    {
+                        info.details.finish(result);
                     }
                 }
                 Update::Jobs(generation, result) if generation == self.job_generation => {
@@ -703,7 +774,18 @@ impl State {
                     }),
                     ..FileCopy::default()
                 }),
-                remote: None,
+                remote: Some(FileCopy {
+                    path: "compressed/movie/Example Movie/Example Movie - CRF 18.mp4".into(),
+                    revision: "demo-remote".into(),
+                    bytes: 5_400_000_000,
+                    tag: Some(media_client::Tag {
+                        role: "feature".into(),
+                        label: "Main feature".into(),
+                        version: Some("CRF 18".into()),
+                        height: Some(1080),
+                    }),
+                    ..FileCopy::default()
+                }),
                 source: None,
                 check: None,
             }],

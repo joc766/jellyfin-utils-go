@@ -1,4 +1,5 @@
 use media_client::{FileCopy, Side, Stream, Tag, TitleFile, Tree};
+use rune::tok::{self, type_};
 use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
 
 use crate::library::{image, job_text, search_field, tree_name, version_tabs};
@@ -477,7 +478,7 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
                     "Run ffprobe"
                 },
                 false,
-                |s| s.load_inspection(true),
+                |s| s.reload_active_inspection(true),
             )));
         }
         if let Some(encoding) = info
@@ -513,6 +514,24 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
         .gap(12.0)
         .radius(10.0)
         .fill(theme().control_track)
+        .child({
+            let count = s.inspections.len().max(1) as f32;
+            let width = if s.inspections.len() <= 1 {
+                300.0
+            } else {
+                ((338.0 - 4.0 * (count - 1.0)) / count).max(150.0)
+            };
+            row()
+                .key("inspection-tabs")
+                .w_full()
+                .gap(4.0)
+                .scroll_x()
+                .children(
+                    s.inspections
+                        .iter()
+                        .map(|tab| inspection_tab(s, tab, width)),
+                )
+        })
         .child(
             row()
                 .items_center()
@@ -529,20 +548,75 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
                     "close-file-info",
                     "Close",
                     false,
-                    State::close_inspection,
+                    State::close_active_inspection,
                 )),
         )
         .child(content)
 }
 
+fn inspection_tab(s: &State, tab: &Inspection, width: f32) -> El {
+    let selected = s.active_inspection.as_deref() == Some(tab.key.as_str());
+    let key = tab.key.clone();
+    let close_key = tab.key.clone();
+    let side = match tab.side {
+        Side::Local => "Local",
+        Side::Remote => "Jellyfin",
+    };
+    let label = format!("{side} · {}", tab.label);
+    let tab_id = format!("inspect-tab-{side}-{}", tab.copy.path);
+    let close_id = format!("inspect-close-{side}-{}", tab.copy.path);
+    row()
+        .w(width)
+        .gap(2.0)
+        .items_center()
+        .radius(6.0)
+        .fill(if selected {
+            tok::accent(0, true).alpha(0.30)
+        } else {
+            theme().bg
+        })
+        .child(
+            el().key(tab_id)
+                .role("tab")
+                .label(label.clone())
+                .a11y_selected(selected)
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
+                .h(30.0)
+                .items_center()
+                .on_press(move |s: &mut State| s.select_inspection(key.clone()))
+                .child(body(label)),
+        )
+        .child(
+            el().key(close_id)
+                .role("button")
+                .label(format!("Close {side} · {}", tab.label))
+                .focusable(true)
+                .size(26.0, 26.0)
+                .center()
+                .radius(5.0)
+                .on_press(move |s: &mut State| s.close_inspection(&close_key))
+                .child(muted("×")),
+        )
+}
+
 fn property(label: impl Into<String>, value: impl Into<String>) -> El {
     row()
         .w_full()
-        .items_center()
+        .items_start()
         .gap(12.0)
         .py(3.0)
-        .child(muted(label).grow(1.0))
-        .child(body(value))
+        .child(muted(label).w(112.0))
+        .child(
+            text(value.into())
+                .font(type_::BODY)
+                .color(theme().text)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
 }
 
 fn codec(stream: &Stream) -> String {
