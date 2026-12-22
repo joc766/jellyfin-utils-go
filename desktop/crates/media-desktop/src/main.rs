@@ -227,6 +227,36 @@ mod tests {
     }
 
     #[test]
+    fn copy_card_opens_info_but_its_job_button_does_not() {
+        let mut state = State::new();
+        state.fixture_project();
+        if let Some(job) = state
+            .jobs
+            .value
+            .as_mut()
+            .and_then(|page| page.jobs.first_mut())
+        {
+            job.can_pause = true;
+            if let Some(media) = job.media.as_mut() {
+                media.kind = Some("vmaf".into());
+            }
+        }
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut app = Runtime::new(state, view::app, (1000.0, 760.0), env);
+        app.frame(0.0);
+        click(&mut app, "job-action-217");
+        assert!(app.state.inspections.is_empty());
+        click(&mut app, "info-local");
+        assert_eq!(
+            app.state.active_inspection().map(|info| info.side),
+            Some(Side::Local)
+        );
+    }
+
+    #[test]
     fn queue_title_opens_its_project() {
         let mut app = demo(true);
         let (x, y) = app.find("job-title-217").unwrap();

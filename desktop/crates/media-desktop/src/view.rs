@@ -569,7 +569,8 @@ pub fn job_ring(_s: &State, job: &Job, size: f32) -> El {
             (&icons::PAUSE, "Pause job")
         };
         interactive(
-            el().role("button")
+            el().key(format!("job-action-{id}"))
+                .role("button")
                 .label(format!("{label} #{id}"))
                 .focusable(true)
                 .size(inner_size, inner_size)

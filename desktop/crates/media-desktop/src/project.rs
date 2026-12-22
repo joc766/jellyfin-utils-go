@@ -402,7 +402,6 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
     {
         descriptors.push(version.to_owned());
     }
-    let access = format!("File information · {side} · {label}");
     let copy_target = copy.clone();
     let title = label.to_owned();
     let info_key = match side {
@@ -418,30 +417,33 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
     if let Some(job) = job {
         header = header.child(job_ring(s, job, 26.0));
     }
-    panel
-        .child(
-            header.child(icon_button(info_key, access, &icons::INFO, move |s| {
-                s.inspect(title.clone(), side, copy_target.clone())
+    interactive(
+        panel
+            .key(info_key)
+            .role("button")
+            .label(format!("Open file information · {side} · {label}"))
+            .focusable(true)
+            .on_press(move |s: &mut State| s.inspect(title.clone(), side, copy_target.clone()))
+            .child(header)
+            .child(muted(if copy.name.is_empty() {
+                &file.name
+            } else {
+                &copy.name
+            }))
+            .child(muted(descriptors.join(" · ")))
+            .children(job.map(|job| {
+                text(format!("{} · {}", job_action(job), job_summary(job)))
+                    .color(theme().text_secondary)
+                    .wrap()
+            }))
+            .children(copy.vmaf.iter().map(|score| {
+                muted(format!(
+                    "VMAF {:.2} · {}",
+                    score.score,
+                    if score.full { "Full" } else { "Sample" }
+                ))
             })),
-        )
-        .child(muted(if copy.name.is_empty() {
-            &file.name
-        } else {
-            &copy.name
-        }))
-        .child(muted(descriptors.join(" · ")))
-        .children(job.map(|job| {
-            text(format!("{} · {}", job_action(job), job_summary(job)))
-                .color(theme().text_secondary)
-                .wrap()
-        }))
-        .children(copy.vmaf.iter().map(|score| {
-            muted(format!(
-                "VMAF {:.2} · {}",
-                score.score,
-                if score.full { "Full" } else { "Sample" }
-            ))
-        }))
+    )
 }
 
 pub fn file_info(s: &State, info: &Inspection) -> El {
