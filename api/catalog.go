@@ -105,6 +105,8 @@ var migrations = []string{`
 	CREATE TABLE raw_source_choices (
 		output TEXT PRIMARY KEY NOT NULL, output_revision TEXT NOT NULL, raw TEXT NOT NULL
 	);
+`, `
+	ALTER TABLE file_details ADD COLUMN raw_source TEXT;
 `}
 
 func migrate(db *sql.DB) error {

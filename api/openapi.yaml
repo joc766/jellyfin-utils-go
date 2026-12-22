@@ -1,0 +1,915 @@
+openapi: 3.1.0
+info:
+  title: Media Manager
+  version: 1.0.0
+  description: |
+    Media Manager runs on a trusted host. It manages its own files, optical
+    drive, and a configured Jellyfin filesystem. Paths and revisions identify
+    resources on the server. Unprefixed legacy endpoints remain available.
+    Provider and filesystem payloads reuse their existing field names where
+    shown here. Treat revisions and fingerprints as opaque strings.
+servers:
+  - url: /api/v1
+security: []
+paths:
+  /openapi.yaml:
+    get:
+      operationId: getOpenAPI
+      summary: Download this contract
+      responses:
+        '200':
+          description: OpenAPI YAML
+          content:
+            application/yaml:
+              schema: {type: string}
+  /config:
+    get:
+      operationId: getConfig
+      summary: Read server capabilities and active root
+      responses:
+        '200':
+          description: Server configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  host: {type: string}
+                  root: {type: string}
+                  live: {type: boolean}
+                  canEjectDisc: {type: boolean}
+                  omdbConfigured: {type: boolean}
+                  presets: {type: array, items: {type: string}}
+                  tunes: {type: array, items: {type: string}}
+        default: {$ref: '#/components/responses/Error'}
+  /settings:
+    get:
+      operationId: getSettings
+      summary: Read settings and provider configuration flags
+      responses: &read
+        '200': {$ref: '#/components/responses/JSON'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: updateSettings
+      summary: Update explicitly supplied settings; provider keys are write-only
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                localBase: {type: string, description: Existing server directory; applied at restart}
+                jellyfinHost: {type: string}
+                jellyfinUser: {type: string}
+                jellyfinBase: {type: string}
+                ignoredFiles: {type: string, description: Comma-separated filenames}
+                omdbKey: {type: string, writeOnly: true}
+                tmdbKey: {type: string, writeOnly: true}
+      responses: *read
+  /storage:
+    get:
+      operationId: getStorage
+      summary: Read total and available bytes
+      parameters:
+        - {$ref: '#/components/parameters/Side'}
+      responses:
+        '200':
+          description: Capacity of the filesystem holding the selected library root
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [total, available]
+                properties:
+                  total: {type: integer, format: int64}
+                  available: {type: integer, format: int64}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs:
+    get:
+      operationId: listJobs
+      summary: List active, waiting, paused, and up to 100 recent finished jobs
+      responses: &jobs
+        '200':
+          description: Job snapshots
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JobPage'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: submitJob
+      summary: Submit a MakeMKV or FFmpeg job
+      requestBody: &jobRequest
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/JobRequest'}
+      responses: &submission
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/preview:
+    post:
+      operationId: previewJob
+      summary: Inspect a job plan without submitting
+      requestBody: *jobRequest
+      responses:
+        '200':
+          description: Command arguments and replacement review; path fields are relative to the active root
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Plan'}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/history:
+    get:
+      operationId: listJobHistory
+      summary: Page through terminal jobs in descending submission-ID order
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+        - {name: beforeId, in: query, schema: {type: integer, minimum: 1}, description: Exclusive cursor from nextBeforeId}
+        - {name: folder, in: query, schema: {type: string}, description: Exact stored job folder}
+      responses: *jobs
+  /jobs/order:
+    put:
+      operationId: reorderJobs
+      summary: Reorder waiting jobs using the last observed order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [before, after]
+              properties:
+                before: {type: array, items: {type: integer}}
+                after: {type: array, items: {type: integer}}
+      responses: &noContent
+        '204': {description: Operation accepted or applied}
+        default: {$ref: '#/components/responses/Error'}
+  /jobs/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/JobID'}
+    get:
+      operationId: getJob
+      summary: Read a current job or a retained terminal job
+      responses:
+        '200':
+          description: Job snapshot
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Job'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: cancelJob
+      summary: Request cancellation; observe the job for the outcome
+      responses: *noContent
+  /jobs/{id}/pause:
+    parameters:
+      - {$ref: '#/components/parameters/JobID'}
+    post:
+      operationId: pauseJob
+      summary: Pause a job that supports resumable transfer
+      responses: *noContent
+  /jobs/{id}/resume:
+    parameters:
+      - {$ref: '#/components/parameters/JobID'}
+    post:
+      operationId: resumeJob
+      summary: Return a paused job to the waiting queue
+      responses: *noContent
+  /jobs/{id}/events:
+    parameters:
+      - {$ref: '#/components/parameters/JobID'}
+    get:
+      operationId: watchJob
+      summary: Follow job snapshots as server-sent events
+      responses:
+        '200':
+          description: Each progress event has a Job JSON object; reconnect to receive the latest snapshot
+          content:
+            text/event-stream:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /library/title:
+    get:
+      operationId: getTitleDetail
+      summary: Compare the Raw and Compressed files for one title on both sides
+      parameters:
+        - {$ref: '#/components/parameters/Kind'}
+        - {$ref: '#/components/parameters/Folder'}
+        - name: compareCopies
+          in: query
+          schema: {type: boolean, default: false}
+          description: Also check same-name copies for checksum equality; poll while checkingCopies is true
+      responses:
+        '200':
+          description: Merged title inventory; an unavailable side is reported per tree without suppressing the other side
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TitleDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /library/titles:
+    get:
+      operationId: listTitles
+      summary: List movie or television title folders
+      parameters:
+        - {$ref: '#/components/parameters/Kind'}
+        - {name: side, in: query, required: true, schema: {type: string, enum: [local, remote]}}
+      responses:
+        '200':
+          description: Title summaries for the selected side
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [Folder, RawFolder, CompressedFolder]
+                  properties:
+                    Folder: {type: string}
+                    RawFolder: {type: string}
+                    CompressedFolder: {type: string}
+                    Raw: {type: boolean}
+                    Compressed: {type: boolean}
+                    Empty: {type: boolean}
+                    Artwork: {type: string}
+                    Thumb: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /library/local-only:
+    get:
+      operationId: countMissingRemoteVideos
+      summary: Count missing remote videos by local title and tree
+      parameters:
+        - {$ref: '#/components/parameters/Kind'}
+      responses: *read
+  /files:
+    get:
+      operationId: listLocalFiles
+      summary: List one level of a local directory; add all for non-video files and details
+      parameters: &directory
+        - {name: dir, in: query, schema: {type: string}}
+        - {name: all, in: query, schema: {type: string}, description: Presence enables this option}
+      responses: *read
+  /remote/files:
+    get:
+      operationId: listRemoteFiles
+      summary: List one level of a Jellyfin directory with file revisions
+      parameters: *directory
+      responses: *read
+  /probe:
+    get:
+      operationId: probeLocalVideo
+      summary: Probe a local video and return audio tracks and input revision
+      parameters:
+        - {$ref: '#/components/parameters/Input'}
+      responses: *read
+  /media/info:
+    parameters:
+      - {$ref: '#/components/parameters/Path'}
+      - {$ref: '#/components/parameters/Side'}
+    get:
+      operationId: getMediaInfo
+      summary: Inspect file details with revision-matched cached metadata where available
+      responses: *read
+    post:
+      operationId: refreshMediaInfo
+      summary: Refresh the probe on the host that holds the file
+      responses: *read
+  /media/play:
+    parameters:
+      - {$ref: '#/components/parameters/Path'}
+      - {name: side, in: query, required: true, schema: {type: string, enum: [local, remote]}}
+      - {name: revision, in: query, schema: {type: string}}
+      - {name: Range, in: header, schema: {type: string}, example: 'bytes=0-4095'}
+    get:
+      operationId: streamCompressedVideo
+      summary: Stream original compressed media bytes; the client controls the sample duration
+      responses:
+        '200': {$ref: '#/components/responses/Media'}
+        '206': {$ref: '#/components/responses/Media'}
+        default: {$ref: '#/components/responses/Error'}
+    head:
+      operationId: checkCompressedVideo
+      summary: Read length and range support without streaming bytes
+      responses:
+        '200': {description: File headers}
+        '206': {description: Range headers}
+        default: {$ref: '#/components/responses/Error'}
+  /frame:
+    get:
+      operationId: getRawFrame
+      summary: Return a JPEG frame from a raw title
+      parameters:
+        - {$ref: '#/components/parameters/Input'}
+        - {$ref: '#/components/parameters/Percent'}
+      responses: &media
+        '200': {$ref: '#/components/responses/Media'}
+        default: {$ref: '#/components/responses/Error'}
+  /play:
+    get:
+      operationId: streamRawVideo
+      summary: Return a raw video sample or stream a full raw title as MP4
+      parameters:
+        - {$ref: '#/components/parameters/Input'}
+        - {name: mode, in: query, required: true, schema: {type: string, enum: [clip, full]}}
+        - {name: percent, in: query, schema: {type: integer, minimum: 0, maximum: 90}, description: Required for clip mode}
+      responses:
+        '200': {$ref: '#/components/responses/Media'}
+        '206': {$ref: '#/components/responses/Media'}
+        default: {$ref: '#/components/responses/Error'}
+  /audio/preview:
+    get:
+      operationId: previewAudioTrack
+      summary: Return a sample of a selected local audio track
+      parameters:
+        - {$ref: '#/components/parameters/Input'}
+        - {$ref: '#/components/parameters/Percent'}
+        - {name: track, in: query, required: true, schema: {type: integer, minimum: 0}}
+        - {name: revision, in: query, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/components/responses/Media'}
+        '206': {$ref: '#/components/responses/Media'}
+        default: {$ref: '#/components/responses/Error'}
+  /disc/latest:
+    get:
+      operationId: getLatestDisc
+      summary: Restore the latest live disc scan and related rips
+      responses: *read
+  /disc/folders:
+    get:
+      operationId: getDiscFolders
+      summary: Read the next and reserved disc numbers for a TV folder
+      parameters:
+        - {$ref: '#/components/parameters/Folder'}
+      responses: *read
+  /disc/eject:
+    post:
+      operationId: ejectDisc
+      summary: Eject the server's optical disc
+      responses: *noContent
+  /disc/open-tray:
+    post:
+      operationId: openDiscTray
+      summary: Open the server's empty optical tray
+      responses: *noContent
+  /organize:
+    get:
+      operationId: listOrganizerFiles
+      summary: List reviewable raw files with their revisions
+      parameters:
+        - {name: root, in: query, required: true, schema: {type: string}}
+      responses: *read
+    post:
+      operationId: organizeRawTitle
+      summary: Classify or correct a raw title without overwriting another file
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [input, revision, role]
+              properties:
+                input: {type: string}
+                revision: {type: string}
+                role: {type: string, enum: [feature, trailer, extra, episode]}
+                name: {type: string}
+                season: {type: integer}
+                episode: {type: integer}
+      responses: *read
+  /title:
+    delete:
+      operationId: deleteNumberedRip
+      summary: Permanently remove a numbered rip
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [input, revision]
+              properties:
+                input: {type: string}
+                revision: {type: string}
+      responses: *noContent
+  /movies:
+    get:
+      operationId: listMovieWorkspaces
+      summary: Read the movie workspace catalog and pending TV review counts
+      responses: *read
+  /movies/history:
+    get:
+      operationId: getMovieHistory
+      summary: Read historical job snapshots for one exact workspace folder
+      parameters:
+        - {$ref: '#/components/parameters/Folder'}
+      responses: *read
+  /movies/match:
+    post:
+      operationId: matchDisc
+      summary: Save a disc match
+      requestBody:
+        required: true
+        description: Folder, Disc, optional Draft, and Scan containing Label, Source, and Titles keyed by title number
+        content: &objectBody
+          application/json:
+            schema: {type: object}
+      responses: *noContent
+  /movies/metadata:
+    post:
+      operationId: refreshMovieMetadata
+      summary: Refresh a workspace's OMDb metadata
+      requestBody:
+        required: true
+        description: Folder and optional Key
+        content: *objectBody
+      responses: *noContent
+  /movies/poster:
+    get:
+      operationId: getMoviePoster
+      summary: Read cached movie workspace artwork
+      parameters:
+        - {$ref: '#/components/parameters/Folder'}
+      responses: *media
+  /movies/transfer/preview:
+    post:
+      operationId: previewMediaUpload
+      summary: Preview an upload or compare local and remote copies
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UploadRequest'}
+      responses:
+        '200':
+          description: Review Fingerprint, Files, Existing, Renamed, and any LocalError or RemoteError before submitting
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  Fingerprint: {type: string}
+                  Files: {type: array, items: {type: object}}
+                  Existing: {type: array, items: {type: object}}
+                  Renamed: {type: array, items: {type: object}}
+                  LocalError: {type: string}
+                  RemoteError: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /movies/transfer:
+    post:
+      operationId: uploadMedia
+      summary: Queue one verified upload per selected file
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/UploadRequest'}
+                - {required: [fingerprint, files]}
+      responses: *submission
+  /remote/download:
+    post:
+      operationId: downloadMedia
+      summary: Queue a verified Jellyfin-to-server download
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path, revision]
+              properties:
+                path: {type: string}
+                revision: {type: string}
+                localPath: {type: string, description: Defaults to path}
+      responses: *submission
+  /vmaf:
+    post:
+      operationId: compareVMAF
+      summary: Queue a comparison of two local file revisions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [raw, output, rawRevision, outputRevision]
+              properties:
+                raw: {type: string}
+                output: {type: string}
+                rawRevision: {type: string}
+                outputRevision: {type: string}
+                full: {type: boolean, default: false}
+      responses: *submission
+  /library/version-tag:
+    post:
+      operationId: updateVersionTag
+      summary: Set or clear a local filename suffix; returns the new path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path, revision, tag]
+              properties:
+                path: {type: string}
+                revision: {type: string}
+                tag: {type: string, description: Empty removes the tag}
+      responses: *read
+  /library/raw-source:
+    put:
+      operationId: updateRawSource
+      summary: Save a per-encode source choice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [output, outputRevision]
+              properties:
+                output: {type: string}
+                outputRevision: {type: string}
+                raw: {type: [string, 'null'], description: Empty selects no source; null or omitted restores automatic resolution}
+                rawRevision: {type: string}
+      responses: *noContent
+  /library/backup:
+    post:
+      operationId: verifyBackup
+      summary: Compare folder layout and verified contents; repeat when Status is checking
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BackupRequest'}
+      responses:
+        '200':
+          description: Verification outcome; a qualifying whole-title or individual-tree check returns a cleanup fingerprint
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [Status]
+                properties:
+                  Status: {type: string, enum: [checking, verified, different, local-only, unavailable]}
+                  Fingerprint: {type: string}
+                  Problem: {type: string}
+                  Folders: {type: array, items: {type: string}}
+        default: {$ref: '#/components/responses/Error'}
+  /library/file:
+    delete:
+      operationId: deleteMediaFile
+      summary: Permanently delete one file from the selected side
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path, side, revision, permanent]
+              properties:
+                path: {type: string}
+                side: {type: string, enum: [local, remote]}
+                revision: {type: string}
+                permanent: {const: true}
+      responses: *noContent
+  /library/remove-folder:
+    post:
+      operationId: removeLocalFolder
+      summary: Apply a confirmed local folder cleanup plan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/BackupRequest'}
+                - type: object
+                  required: [fingerprint, permanent]
+                  anyOf:
+                    - {required: [tree]}
+                    - {required: [wholeTitle], properties: {wholeTitle: {const: true}}}
+                  properties:
+                    fingerprint: {type: string}
+                    permanent: {const: true}
+                    withoutBackup: {type: boolean, default: false}
+      responses: *noContent
+  /library/remove-empty:
+    post:
+      operationId: removeEmptyTitle
+      summary: Remove empty local title folders and the stale catalog record
+      requestBody:
+        required: true
+        description: Kind (movie or tv) and Folder
+        content: *objectBody
+      responses: *noContent
+  /omdb/search:
+    post:
+      operationId: searchOMDb
+      summary: Search OMDb or resolve an IMDb ID
+      requestBody:
+        required: true
+        description: Query, Type (movie or series), and optional Key
+        content: *objectBody
+      responses: *read
+  /library/artwork:
+    get:
+      operationId: getFolderArtwork
+      summary: Read artwork from a title folder
+      parameters:
+        - {$ref: '#/components/parameters/Path'}
+        - {name: side, in: query, required: true, schema: {type: string, enum: [local, remote]}}
+      responses: *media
+  /library/poster:
+    get:
+      operationId: getSavedArtwork
+      summary: Read saved artwork by IMDb ID
+      parameters:
+        - {$ref: '#/components/parameters/IMDb'}
+        - {$ref: '#/components/parameters/Art'}
+      responses: *media
+    post:
+      operationId: saveOMDbArtwork
+      summary: Save poster or thumb artwork from OMDb
+      requestBody:
+        required: true
+        description: IMDb, Kind (movie or series), and optional Art (poster or thumb)
+        content: *objectBody
+      responses: *noContent
+  /library/poster-status:
+    get:
+      operationId: previewArtworkUpload
+      summary: Review the artwork upload target and replacement fingerprint
+      parameters:
+        - {$ref: '#/components/parameters/Kind'}
+        - {$ref: '#/components/parameters/Folder'}
+        - {$ref: '#/components/parameters/Art'}
+      responses: *read
+  /library/poster-upload:
+    post:
+      operationId: uploadArtwork
+      summary: Queue a verified artwork upload
+      requestBody:
+        required: true
+        description: Kind, Folder, Art, Fingerprint, and explicit Replace where required
+        content: *objectBody
+      responses: *submission
+  /tmdb/gallery:
+    parameters:
+      - {$ref: '#/components/parameters/IMDb'}
+      - {$ref: '#/components/parameters/Kind'}
+      - {name: art, in: query, required: true, schema: {type: string, enum: [poster, thumb]}}
+    get:
+      operationId: listTMDbArtwork
+      summary: List candidate TMDb images for the slot
+      responses: *read
+    post:
+      operationId: selectTMDbArtwork
+      summary: Select and save a TMDb image
+      requestBody:
+        required: true
+        description: Path from the gallery response's file_path
+        content: *objectBody
+      responses: *noContent
+  /tmdb/thumbnail:
+    get:
+      operationId: getTMDbThumbnail
+      summary: Proxy a small TMDb candidate image
+      parameters:
+        - {$ref: '#/components/parameters/Path'}
+        - {$ref: '#/components/parameters/Art'}
+      responses: *media
+  /tmdb/selection:
+    get:
+      operationId: getTMDbSelection
+      summary: Read saved poster and thumb selections
+      parameters:
+        - {$ref: '#/components/parameters/IMDb'}
+      responses: *read
+  /tmdb/artwork:
+    get:
+      operationId: getSavedTMDbArtwork
+      summary: Read the cached image bytes for a saved selection
+      parameters:
+        - {$ref: '#/components/parameters/IMDb'}
+        - {$ref: '#/components/parameters/Path'}
+        - {name: art, in: query, required: true, schema: {type: string, enum: [poster, thumb]}}
+      responses: *media
+components:
+  parameters:
+    JobID: {name: id, in: path, required: true, schema: {type: integer, minimum: 1}}
+    Folder: {name: folder, in: query, required: true, schema: {type: string}}
+    Kind: {name: kind, in: query, required: true, schema: {type: string, enum: [movie, tv]}}
+    Side: {name: side, in: query, schema: {type: string, enum: [local, remote], default: local}}
+    Path: {name: path, in: query, required: true, schema: {type: string}}
+    Input: {name: input, in: query, required: true, schema: {type: string}}
+    Percent: {name: percent, in: query, required: true, schema: {type: integer, minimum: 0, maximum: 90}}
+    IMDb: {name: imdb, in: query, required: true, schema: {type: string}}
+    Art: {name: art, in: query, schema: {type: string, enum: [poster, thumb], default: poster}}
+  responses:
+    JSON:
+      description: JSON resource payload in the existing domain format
+      content:
+        application/json:
+          schema: {}
+    Media:
+      description: Media bytes with the corresponding content type
+      content:
+        '*/*': {}
+    Accepted:
+      description: Queued successfully; completion is reported by the job endpoint
+      headers:
+        Location: {schema: {type: string}, description: URL of the first job}
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [jobIds]
+            properties:
+              jobIds: {type: array, minItems: 1, items: {type: integer, minimum: 1}}
+    Error:
+      description: Structured request or server error
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code, message]
+                properties:
+                  code: {type: string}
+                  message: {type: string}
+  schemas:
+    JobRequest:
+      type: object
+      required: [tool]
+      additionalProperties: false
+      properties:
+        tool: {type: string, enum: [ffmpeg, makemkv]}
+        input: {type: string}
+        inputRevision: {type: string}
+        output: {type: string}
+        versionTag: {type: string}
+        source: {type: string, enum: [dvd, bd]}
+        height: {type: integer}
+        crf: {type: [integer, 'null']}
+        rateControl: {type: string, enum: [crf, two-pass]}
+        videoKbps: {type: integer}
+        preset: {type: string}
+        tune: {type: string}
+        deinterlace: {type: string}
+        parity: {type: string}
+        audio: {type: string}
+        track: {type: integer, minimum: 0}
+        tracks: {type: array, items: {type: integer, minimum: 0}}
+        detectCrop: {type: boolean}
+        level41: {type: boolean}
+        overwrite: {type: boolean}
+        action: {type: string, enum: [drives, info, rip]}
+        drive: {type: integer, minimum: 0, maximum: 15}
+        title: {type: [integer, 'null'], minimum: 0}
+        titles: {type: array, items: {type: integer, minimum: 0}}
+        replay: {type: boolean}
+        numbered: {type: boolean}
+        reuseDisc: {type: boolean}
+        scanID: {type: integer}
+        replace: {type: array, items: {type: string}, description: Explicitly confirmed numbered rip paths}
+        replaceRevisions: {type: object, additionalProperties: {type: string}, description: Revisions keyed by previewed relative paths}
+    Plan:
+      type: object
+      required: [label, command]
+      properties:
+        label: {type: string}
+        command: {type: array, items: {type: string}}
+        commands: {type: array, items: {type: array, items: {type: string}}}
+        targets: {type: array, items: {type: string}}
+        existing: {type: array, items: {type: string}}
+        incomplete: {type: array, items: {type: string}}
+        revisions: {type: object, additionalProperties: {type: string}}
+    Job:
+      type: object
+      required: [id, label, status, finished, failed, percent, elapsedSeconds, queuedAt, canPause]
+      properties:
+        id: {type: integer}
+        label: {type: string}
+        status: {type: string, enum: [queued, running, pausing, paused, cancelling, completed, failed, cancelled, interrupted]}
+        finished: {type: boolean}
+        failed: {type: boolean}
+        error: {type: string}
+        percent: {type: number}
+        positionSeconds: {type: number}
+        durationSeconds: {type: number}
+        elapsedSeconds: {type: number}
+        remainingSeconds: {type: number}
+        queuedAt: {type: integer, description: Unix milliseconds}
+        endedAt: {type: integer, description: Unix milliseconds}
+        bytes: {type: integer}
+        speed: {type: string}
+        encodePass: {type: integer}
+        transferBytesPerSecond: {type: number}
+        transferTotalBytes: {type: integer}
+        transferPhase: {type: string}
+        canPause: {type: boolean}
+        cleaningUp: {type: boolean}
+        media: {type: object, description: 'Existing job Media payload (Input, Output, Folder, Kind, Options, etc.)'}
+        makeMKV: {type: object, description: Existing MakeMKV counters and discovered drives or titles}
+    JobPage:
+      type: object
+      required: [jobs]
+      properties:
+        jobs: {type: array, items: {$ref: '#/components/schemas/Job'}}
+        nextBeforeId: {type: integer}
+    TitleDetail:
+      type: object
+      required: [kind, folder, inventories, files]
+      properties:
+        kind: {type: string, enum: [movie, tv]}
+        folder: {type: string}
+        inventories:
+          type: array
+          items:
+            type: object
+            required: [tree, localFolder, remoteFolder, localPresent, remotePresent]
+            properties:
+              tree: {type: string, enum: [raw, compressed]}
+              localFolder: {type: string}
+              remoteFolder: {type: string}
+              localPresent: {type: boolean}
+              remotePresent: {type: boolean}
+              fingerprint: {type: string}
+              checkingCopies: {type: boolean}
+              localError: {type: string}
+              remoteError: {type: string}
+        files: {type: array, items: {$ref: '#/components/schemas/TitleFile'}}
+    TitleFile:
+      type: object
+      required: [id, tree, name]
+      properties:
+        id: {type: string, description: ID within this title snapshot}
+        tree: {type: string, enum: [raw, compressed]}
+        name: {type: string}
+        local: {$ref: '#/components/schemas/FileCopy'}
+        remote: {$ref: '#/components/schemas/FileCopy'}
+        check:
+          type: object
+          properties:
+            LocalName: {type: string}
+            RemoteName: {type: string}
+            Verified: {type: boolean}
+            Checking: {type: boolean}
+        source:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: string, enum: [recorded, selected, assumed, none]}
+            path: {type: string}
+            fileId: {type: string, description: References an available raw row in this response}
+            choice: {type: string, description: Explicit choice; empty means no source}
+    FileCopy:
+      type: object
+      required: [path, Name, Revision, Bytes, Modified]
+      properties:
+        path: {type: string}
+        Name: {type: string}
+        Revision: {type: string}
+        Bytes: {type: integer}
+        Modified: {type: integer, description: Unix milliseconds}
+        ReadOnly: {type: boolean}
+        Tag: {type: object, description: 'Existing Role, Label, Version, Height, Season, and Episode fields'}
+        VMAF: {type: array, items: {type: object}, description: Scores for current revisions only}
+    UploadRequest:
+      type: object
+      required: [folder, library, tree]
+      properties:
+        folder: {type: string}
+        remoteFolder: {type: string, description: Defaults to folder}
+        library: {type: string, enum: [movie, tv]}
+        tree: {type: string, enum: [raw, compressed]}
+        compareCopies: {type: boolean}
+        fingerprint: {type: string}
+        batchName: {type: string}
+        files:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            type: object
+            required: [name, destinationName]
+            properties:
+              name: {type: string}
+              destinationName: {type: string}
+              replaceRevision: {type: string}
+    BackupRequest:
+      type: object
+      required: [kind, folder]
+      properties:
+        kind: {type: string, enum: [movie, tv]}
+        folder: {type: string}
+        tree: {type: string, enum: [raw, compressed]}
+        wholeTitle: {type: boolean, description: Check all local versions together and automatically skip configured ignored files. Omit tree when using this option.}
+        remoteRaw: {type: string}
+        remoteCompressed: {type: string}
+        discardFinderMetadata: {type: boolean}

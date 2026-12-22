@@ -50,7 +50,7 @@ func (s server) queueVMAF(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 409)
 		return
 	}
-	respond(w, map[string]int{"ID": ids[0]})
+	respondSubmission(w, ids, map[string]int{"ID": ids[0]})
 }
 
 func (s server) vmafSpec(in vmafRequest) (jobs.Spec, error) {

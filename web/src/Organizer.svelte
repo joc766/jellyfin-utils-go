@@ -2,7 +2,7 @@
   import { RefreshCw, Check, Disc3 } from '@lucide/svelte'
   import { untrack } from 'svelte'
   import { request, titleJobs, bytes, type LatestDisc, type Job, type RawTitle } from './media'
-  import { basename, dirname, descriptors, findTitle, filenameOrder, titleFiles, type Entry, type Preview } from './title-files'
+  import { basename, dirname, filenameOrder, type TitleDetail } from './title-files'
   import TitleEditor from './TitleEditor.svelte'
 
   let {root,disc,jobs,navigate,reload}:{
@@ -65,31 +65,29 @@
     completed
     revision
     if(!showOrganizer || !hasFiles) return
-    const name=folder, library=kind
-    const snapshot=untrack(()=>related)
+    const query=new URLSearchParams({folder,kind})
     const controller=new AbortController()
     const signal=controller.signal
     copies=undefined
     copyError=false
-    const lookup=async (side:string)=>findTitle(await request<Entry[]>(`/library/titles?side=${side}&kind=${library}`,'GET',undefined,signal),name)
-    Promise.all([lookup('local'),lookup('remote').catch(()=>undefined)]).then(async ([local,remote])=>{
-      const inventories=await Promise.all(descriptors(library,name,local,remote).map(async i=>({
-        ...i,plan:await request<Preview>('/movies/transfer/preview','POST',{
-          folder:i.localFolder,remoteFolder:i.remoteFolder,library,tree:i.tree
-        },signal)
-      })))
+    request<TitleDetail>('/api/v1/library/title?'+query,'GET',undefined,signal).then(detail=>{
       if(signal.aborted) return
       const found=new Map<string,string[]>()
-      for(const row of titleFiles(inventories,[],snapshot)) {
-        if(!row.raw?.local) continue
-        const names=[]
-        if(row.compressed?.local) names.push(`Compressed · ${row.compressed.name}`)
-        if(row.raw.remote) names.push(`Jellyfin raw · ${row.raw.remote.Name}`)
-        if(row.compressed?.remote) names.push(`Jellyfin compressed · ${row.compressed.remote.Name}`)
-        found.set(row.raw.inventory.localRoot+'/'+row.raw.name,names)
+      const rawPaths=new Map<string,string>()
+      for(const file of detail.files) {
+        if(file.tree!=='raw' || !file.local) continue
+        rawPaths.set(file.id,file.local.path)
+        found.set(file.local.path,file.remote?[`Jellyfin raw · ${file.remote.Name}`]:[])
+      }
+      for(const file of detail.files) {
+        const raw=rawPaths.get(file.source?.fileId ?? '')
+        if(!raw) continue
+        const names=found.get(raw)!
+        if(file.local) names.push(`Compressed · ${file.name}`)
+        if(file.remote) names.push(`Jellyfin compressed · ${file.remote.Name}`)
       }
       copies=found
-      copyError=inventories.some(i=>i.plan.RemoteError || i.plan.LocalError)
+      copyError=detail.inventories.some(i=>i.remoteError || i.localError)
     }).catch(()=>{if(!signal.aborted) copyError=true})
     return ()=>controller.abort()
   })

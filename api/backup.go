@@ -23,6 +23,7 @@ import (
 type backupRequest struct {
 	Kind, Folder, RemoteRaw, RemoteCompressed, Tree string
 	DiscardFinderMetadata                           bool
+	WholeTitle                                      bool
 }
 
 type backupPair struct {
@@ -52,7 +53,7 @@ type backupStatus struct {
 
 func (in backupRequest) valid() bool {
 	if in.Folder == "" || (in.Tree != "" && in.Tree != "raw" && in.Tree != "compressed") ||
-		(in.Tree == "" && in.DiscardFinderMetadata) {
+		(in.Tree == "" && in.DiscardFinderMetadata) || (in.WholeTitle && in.Tree != "") {
 		return false
 	}
 	for _, folder := range []string{in.Folder, in.RemoteRaw, in.RemoteCompressed} {
@@ -174,8 +175,28 @@ done
 }
 
 func (s server) backupSnapshot(ctx context.Context, p transferPlan, in backupRequest) ([]backupInventory, error) {
+	var out []backupInventory
 	title := libraryTitle{RawFolder: in.Folder, CompressedFolder: in.Folder}
-	if in.Tree == "" {
+	if in.WholeTitle {
+		var err error
+		out, err = s.wholeTitleSnapshot(in)
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			pair := &out[i].Pair
+			tree, _, _ := strings.Cut(pair.Local, "/")
+			remote := in.RemoteRaw
+			if tree == "compressed" {
+				remote = in.RemoteCompressed
+			}
+			pair.Remote = pair.Local
+			if remote != "" {
+				pair.Remote = path.Join(tree, in.Kind, remote)
+			}
+		}
+		title = libraryTitle{}
+	} else if in.Tree == "" {
 		titles, err := s.localLibraryTitles(in.Kind, false)
 		if err != nil {
 			return nil, err
@@ -183,7 +204,6 @@ func (s server) backupSnapshot(ctx context.Context, p transferPlan, in backupReq
 		mergeLibraryTitles(titles)
 		title = titles[in.Folder]
 	}
-	var out []backupInventory
 	for _, version := range []struct{ tree, local, remote string }{
 		{"raw", title.RawFolder, in.RemoteRaw},
 		{"compressed", title.CompressedFolder, in.RemoteCompressed},
@@ -222,7 +242,7 @@ func (s server) backupSnapshot(ctx context.Context, p transferPlan, in backupReq
 	}
 	for i := range out {
 		pair := &out[i]
-		if (in.Tree == "" && len(pair.Local) != len(pair.Remote)) || backupShapeMatches([]backupInventory{*pair}, in.Tree != "") {
+		if (!in.cleanup() && len(pair.Local) != len(pair.Remote)) || backupShapeMatches([]backupInventory{*pair}, in.cleanup()) {
 			continue
 		}
 		destination := path.Join(p.Destination, pair.Pair.Remote)
@@ -321,6 +341,25 @@ func withoutIgnoredFiles(found []backupInventory, ignored []string) ([]backupInv
 		})
 	}
 	return copies, count
+}
+
+func (in backupRequest) cleanup() bool { return in.Tree != "" || in.WholeTitle }
+
+func titleCleanupContents(found []backupInventory, ignored []string) ([]backupInventory, int) {
+	contents, count := withoutIgnoredFiles(found, ignored)
+	// A directory tree containing only ignored files or empty directories
+	// doesn't require a Jellyfin counterpart.
+	return slices.DeleteFunc(contents, func(pair backupInventory) bool {
+		return !slices.ContainsFunc(pair.Local, func(entry backupEntry) bool { return entry.Type == "f" })
+	}), count
+}
+
+func cleanupFolders(found []backupInventory) []string {
+	folders := make([]string, 0, len(found))
+	for _, pair := range found {
+		folders = append(folders, pair.Pair.Local)
+	}
+	return folders
 }
 
 func backupDigest(value any) string {
@@ -515,7 +554,7 @@ func (s server) checkBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := s.remoteLocation("")
 	if err != nil {
-		respond(w, backupStatus{Status: "unavailable"})
+		respond(w, backupStatus{Status: "unavailable", Problem: err.Error()})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
@@ -525,7 +564,17 @@ func (s server) checkBackup(w http.ResponseWriter, r *http.Request) {
 		respond(w, backupStatus{Status: "unavailable"})
 		return
 	}
-	if in.Tree != "" && !in.DiscardFinderMetadata && len(found) == 1 && len(found[0].Remote) == 0 {
+	ignored := s.ignoredFiles()
+	contents, ignoredFiles := found, 0
+	if in.WholeTitle {
+		contents, ignoredFiles = titleCleanupContents(found, ignored)
+	} else if in.DiscardFinderMetadata {
+		contents, ignoredFiles = withoutIgnoredFiles(found, ignored)
+	}
+	wholeUnbacked := in.WholeTitle && len(contents) != 0 && !slices.ContainsFunc(found, func(pair backupInventory) bool {
+		return len(pair.Remote) != 0
+	})
+	if wholeUnbacked || (in.Tree != "" && !in.DiscardFinderMetadata && len(found) == 1 && len(found[0].Remote) == 0) {
 		absent, err := remoteTitleAbsent(ctx, p, in)
 		if err != nil {
 			respond(w, backupStatus{Status: "unavailable"})
@@ -539,24 +588,23 @@ func (s server) checkBackup(w http.ResponseWriter, r *http.Request) {
 			}
 			if len(title) > 0 {
 				status := backupStatus{Status: "local-only", Fingerprint: folderCleanupFingerprint(p, title, false, true)}
-				for _, pair := range title {
-					status.Folders = append(status.Folders, pair.Pair.Local)
-				}
+				status.Folders = cleanupFolders(title)
 				respond(w, status)
 				return
 			}
 		}
 	}
-	ignored := s.ignoredFiles()
-	contents, ignoredFiles := found, 0
-	if in.DiscardFinderMetadata {
-		contents, ignoredFiles = withoutIgnoredFiles(found, ignored)
+	problem := backupShapeProblem(contents, in.cleanup())
+	if in.WholeTitle && len(found) != 0 && len(contents) == 0 {
+		problem = ""
 	}
-	if problem := backupShapeProblem(contents, in.Tree != ""); problem != "" {
+	if problem != "" {
 		status := backupStatus{Status: "different"}
-		if in.Tree != "" {
+		if in.cleanup() {
 			status.Problem = problem
-			if !in.DiscardFinderMetadata {
+			if in.WholeTitle {
+				status.IgnoredFiles = ignoredFiles
+			} else if !in.DiscardFinderMetadata {
 				if media, count := withoutIgnoredFiles(found, ignored); count > 0 && backupShapeMatches(media, true) {
 					status.IgnoredFiles = count
 				}
@@ -569,21 +617,33 @@ func (s server) checkBackup(w http.ResponseWriter, r *http.Request) {
 		Host, User, Root, Kind, Folder, Tree string
 		DiscardFinderMetadata                bool
 	}{p.Host, p.User, p.Destination, in.Kind, in.Folder, in.Tree, in.DiscardFinderMetadata})
+	if in.WholeTitle {
+		key = backupDigest(struct {
+			Title   string
+			Ignored []string
+		}{key, ignored})
+	}
 	snapshot := backupDigest(found)
 	reply := func(status backupStatus) {
-		if in.Tree != "" && status.Status == "verified" {
+		if in.cleanup() && status.Status == "verified" {
 			status.Fingerprint = folderCleanupFingerprint(p, found, in.DiscardFinderMetadata, false)
+			if in.WholeTitle {
+				status.Fingerprint = wholeCleanupFingerprint(p, found, ignored)
+			}
+			status.Folders = cleanupFolders(found)
 			status.IgnoredFiles = ignoredFiles
-			for _, entry := range contents[0].Local {
-				if entry.Type == "f" {
-					status.Files++
+			for _, pair := range contents {
+				for _, entry := range pair.Local {
+					if entry.Type == "f" {
+						status.Files++
+					}
 				}
 			}
 		}
 		respond(w, status)
 	}
 	status, err := s.catalog.cachedBackup(ctx, key, snapshot)
-	if err == nil && (in.Tree == "" || status.Status != "different") {
+	if err == nil && (!in.cleanup() || status.Status != "different") {
 		reply(status)
 		return
 	}
@@ -602,7 +662,7 @@ func (s server) checkBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	work := func(ctx context.Context) {
 		cached, err := s.catalog.cachedBackup(ctx, key, snapshot)
-		if err != sql.ErrNoRows && !(err == nil && in.Tree != "" && cached.Status == "different") {
+		if err != sql.ErrNoRows && !(err == nil && in.cleanup() && cached.Status == "different") {
 			return
 		}
 		check, cancel := context.WithTimeout(ctx, 4*time.Hour)

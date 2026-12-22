@@ -10,7 +10,10 @@ The panel listens on `0.0.0.0:8080` (all IPv4 interfaces). Open [127.0.0.1:8080]
 
 **No login is required.** Anyone who can reach TCP port 8080 can run jobs, change settings, and delete media. Limit access to trusted networks and devices using firewall rules and tailnet policy. Paths are relative to the active local media directory (defaults to the server's working directory). Use a trusted media directory without symlinks.
 
+To listen only on a specific interface, set `PANEL_LISTEN_ADDR` to a local IPv4 address and port, such as the Mac mini’s Tailscale IPv4 address followed by `:8080`. For local use only, set `PANEL_LISTEN_ADDR=127.0.0.1:8080`. The default remains all IPv4 interfaces; Tailscale policy does not control connections over a separate LAN interface.
+
 For a separate development frontend, `PANEL_DEV=1` enables non-credentialed CORS for all origins, including preflight requests. Use an isolated test media directory: arbitrary websites reachable from your browser can issue destructive requests in this mode. Leave it unset when opening the built-in panel directly through an IP address or hostname.
+The `/api/v1` routes retain browser origin checks and do not enable CORS under `PANEL_DEV`. Native clients can connect without an Origin header or browser session.
 
 ## Panel
 
@@ -20,7 +23,7 @@ For a separate development frontend, `PANEL_DEV=1` enables non-credentialed CORS
 
 Settings are stored in `settings.sqlite` in the local state directory, separate from per-volume catalogs. Saved values override environment defaults (`OMDB_API_KEY`, `MEDIA_ROOT` or `LOCAL_BASE`, `JELLYFIN_HOST`, `JELLYFIN_USER`, `JELLYFIN_BASE`). The OMDb key is write-only in the panel; leave its field blank to keep it, or use **Remove key on save** to disable it, including the environment fallback. The key is stored in plaintext in the owner-only database, so treat backups of it as credentials. Media-directory changes apply on restart.
 
-**Ignored files** is a comma-separated list of filenames that never count as media, defaulting to `.DS_Store`. Folders holding only ignored files are treated as empty: they can be deleted from the Library card menu, and backup verification offers to discard them. Clearing the list ignores nothing.
+**Ignored files** is a comma-separated list of filenames that never count as media, defaulting to `.DS_Store`. **Local folder cleanup** checks the title’s complete Raw and Compressed folders together and skips ignored files at every level. It lists the local folders to be deleted before asking for confirmation. Folders holding only ignored files can also be deleted from the Library card menu. Clearing the list ignores nothing.
 
 ### Movie workspaces
 
@@ -118,7 +121,30 @@ API: `POST /omdb/search` takes `query`, `type` (`movie` or `series`) and an opti
 
 ## Clients
 
-`POST /preview` and `POST /queue` accept the same JSON. The CLI reads it from stdin; omit `-preview` to enqueue:
+Start with the [OpenAPI contract](api/openapi.yaml), also served at `/api/v1/openapi.yaml`. Native clients under [`client/`](client/) can use `Call` for JSON operations and `Watch` for job events. The CLI supports `-server http://<server>:8080` or the `MEDIA_MANAGER_URL` environment variable. For example:
+
+```sh
+export MEDIA_MANAGER_URL=http://mac-mini:8080
+go run ./cli titles movie local
+go run ./cli title movie 'Inception (2010) [imdbid-tt1375666]'
+go run ./cli jobs
+go run ./cli history
+go run ./cli job 42
+go run ./cli watch 42
+echo '{"tool":"makemkv","action":"drives","replay":true}' | go run ./cli preview
+```
+
+### Versioned API behavior
+
+- **Library:** `GET /api/v1/library/titles?kind=movie&side=local` lists titles. `GET /api/v1/library/title?kind=movie&folder=…` returns both trees in one response. `files` pairs the two locations by exact name first and verified rename second. Each compressed video includes source provenance (`recorded`, `selected`, `assumed`, or `none`); `source.fileId` points to a raw row in the same response when available. Local or remote failures appear on that tree’s inventory, so a remote outage does not erase local files. A valid folder with no files returns an empty inventory. Use `compareCopies=true` to request verification of same-name copies too, and refresh while `checkingCopies` is true.
+- **Preview and confirm:** Use `POST /api/v1/jobs/preview` with the same job body as `POST /api/v1/jobs`. For an encode replacement, set `overwrite:true` and send the returned `revisions` as `replaceRevisions`. For numbered rip replacements or partial cleanup, also send the confirmed `existing` and `incomplete` paths in `replace`. Those paths are server-relative; the displayed commands themselves can contain absolute paths. For transfers, artwork upload, and folder cleanup, carry the previewed fingerprint back to the matching action. Re-read and reconfirm after a conflict.
+- **Jobs:** Every v1 submission returns `202`, `{"jobIds":[…]}`, and a `Location` for the first job. This includes `/vmaf`, `/remote/download`, `/movies/transfer`, and `/library/poster-upload` under `/api/v1`. The combined `/jobs` list shows live and recent work; `/jobs/{id}` can also retrieve older retained jobs. `/jobs/history?limit=50&beforeId=…` pages terminal records in descending job-ID order. Pass `nextBeforeId` as the next `beforeId`; its absence means there is no next page. Refresh the first page to see newly finished jobs.
+- **Progress and retries:** `/jobs/{id}/events` emits named `progress` events with the same snapshot shape as the single-job resource. A reconnect starts at the latest state, without replaying intermediate events. A terminal event has `finished:true`; use `status` to tell completion from failure, cancellation, or interruption. Reads and previews can be repeated; some reads run probes or schedule verification. **Submissions and destructive operations have no idempotency key.** If a connection drops after submitting, check current jobs, history, and inventory before retrying.
+- **HTTP conventions:** Send bodies as `application/json`. HTTP errors use `{"error":{"code":"conflict","message":"…"}}`, or the corresponding code for the HTTP status. Branch on status/code rather than message text. An accepted cancellation is not a finished job. Some successful domain responses have their own status or report a partial outage. Existing domain payload names, such as `Files`, `Revision`, and MakeMKV’s result fields, are preserved as documented so they don’t silently change meaning.
+
+### Legacy CLI and endpoints
+
+`POST /preview` and `POST /queue` remain available with their original response fields. The CLI without a subcommand reads their JSON from stdin; omit `-preview` to enqueue:
 
 ```sh
 echo '{"tool":"ffmpeg","source":"bd","input":"raw/movie/Title/movie.mkv","output":"compressed/movie/Title/movie.mp4","height":720,"crf":18,"preset":"slow","tune":"film","deinterlace":"auto","parity":"auto","level41":true,"track":0,"audio":"stereo","detectCrop":false,"overwrite":false}' | go run ./cli -preview

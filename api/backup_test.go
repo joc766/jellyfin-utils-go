@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -171,6 +172,31 @@ func testBackupBadgeSSH(t *testing.T, s server, remote transferPlan, base string
 		t.Fatalf("raw version was not preserved: %v", err)
 	}
 	ssh("", `test "$(cat -- "$1/$2")" = matching; test -f "$1/$3"; test -f "$1/server-only.jpg"`, remoteDir, filename, dotfile)
+	writeTestMedia(t, s.root, path.Join(compressed, filename), content)
+	writeTestMedia(t, s.root, path.Join(compressed, ".DS_Store"), "Finder metadata")
+	writeTestMedia(t, s.root, path.Join(path.Dir(raw), ".DS_Store"), "nested Finder metadata")
+	cleanup.Tree, cleanup.DiscardFinderMetadata, cleanup.WholeTitle = "", false, true
+	hidden := filepath.Join(path.Dir(raw), ".unbacked")
+	writeTestMedia(t, s.root, hidden, "real hidden file")
+	report = call(t, h, "POST", "/library/backup", body(), 200)
+	if !strings.Contains(report, ".unbacked is missing from Jellyfin") || strings.Contains(report, `"Fingerprint"`) {
+		t.Fatalf("whole-title cleanup ignored a real file: %s", report)
+	}
+	if err := os.Remove(filepath.Join(s.root, hidden)); err != nil {
+		t.Fatal(err)
+	}
+	verify()
+	report = call(t, h, "POST", "/library/backup", body(), 200)
+	if !strings.Contains(report, `"IgnoredFiles":2`) || !strings.Contains(report, path.Dir(path.Dir(raw))) || !strings.Contains(report, compressed) {
+		t.Fatalf("whole-title review did not include both folders and ignored files: %s", report)
+	}
+	call(t, h, "POST", "/library/remove-folder", body(), 204)
+	for _, folder := range []string{compressed, path.Dir(path.Dir(raw))} {
+		if _, err := os.Stat(filepath.Join(s.root, folder)); !os.IsNotExist(err) {
+			t.Fatalf("whole-title cleanup left %s: %v", folder, err)
+		}
+	}
+	ssh("", `test -f "$1"; test -f "$2"`, remoteFile, path.Join(base, raw))
 }
 
 func testRenamedBackupSSH(t *testing.T, s server, remote transferPlan, base string) {
@@ -207,6 +233,16 @@ func testRenamedBackupSSH(t *testing.T, s server, remote transferPlan, base stri
 	}
 	if match := preview(); !match.Verified || match.Checking {
 		t.Fatalf("new upload did not save its verification: %+v", match)
+	}
+	var title titleDetails
+	query := url.Values{"kind": {"movie"}, "folder": {folder}}
+	if err := json.Unmarshal([]byte(call(t, h, "GET", "/api/v1/library/title?"+query.Encode(), "", 200)), &title); err != nil {
+		t.Fatal(err)
+	}
+	if len(title.Files) != 1 || title.Files[0].Local == nil || title.Files[0].Remote == nil ||
+		title.Files[0].Local.Path != path.Join(dir, source) || title.Files[0].Remote.Path != path.Join(dir, alias) ||
+		title.Files[0].Check == nil || !title.Files[0].Check.Verified || title.Inventories[1].Fingerprint != p.fingerprint() {
+		t.Fatalf("title detail did not pair the verified rename or preserve the upload fingerprint: %+v", title)
 	}
 	badge := func() string {
 		t.Helper()

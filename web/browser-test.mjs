@@ -29,6 +29,22 @@ async function order(page, expected) {
   }, expected)
 }
 
+const titleDetailRoute='**/api/v1/library/title?*'
+function titleDetail(route,{raw=[],compressed=[],rawFingerprint='raw',compressedFingerprint='compressed',empty=false}={}) {
+  const query=new URL(route.request().url()).searchParams
+  const kind=query.get('kind'), folder=query.get('folder')
+  const inventories=['raw','compressed'].map(tree=>({
+    tree,localFolder:folder,remoteFolder:folder,localPresent:!empty,remotePresent:true,
+    fingerprint:tree==='raw'?rawFingerprint:compressedFingerprint
+  }))
+  const files=Object.entries({raw,compressed}).flatMap(([tree,rows])=>rows.map(([local,remote,check,source])=>{
+    const name=(local ?? remote).Name
+    const copy=file=>file && {...file,path:`${tree}/${kind}/${folder}/${file.Name}`}
+    return {id:`${tree}/${name}`,tree,name,local:copy(local),remote:copy(remote),check,source}
+  }))
+  return route.fulfill({json:{kind,folder,inventories,files}})
+}
+
 try {
   const desktop = await client(1366,850)
   const shared=await browser.newPage({viewport:{width:320,height:800}})
@@ -46,9 +62,13 @@ try {
   await shared.route('**/library/titles?*',route=>route.fulfill({json:
     route.request().url().includes('side=local')?[{Folder:sharedTitle,RawFolder:sharedTitle,CompressedFolder:sharedTitle}]:[]
   }))
-  await shared.route('**/movies/transfer/preview',route=>route.fulfill({json:route.request().postDataJSON().tree==='raw'?
-    {Files:[rawMain,alternate],Existing:[],Fingerprint:'raw',Encoded:{[`${rawRoot}/${rawMain.Name}`]:`${compressedRoot}/${twoPass.Name}`}}:
-    {Files:[original,twoPass],Existing:[],Fingerprint:'compressed',RawSources:rawChoice===undefined?{}:{[output]:rawChoice}}
+  await shared.route(titleDetailRoute,route=>titleDetail(route,{
+    raw:[[rawMain],[alternate]],
+    compressed:[
+      [original,undefined,undefined,rawChoice===undefined?{kind:'assumed',fileId:`raw/${rawMain.Name}`}:
+        {kind:'selected',choice:rawChoice,fileId:rawChoice?`raw/${alternate.Name}`:undefined}],
+      [twoPass,undefined,undefined,{kind:'recorded',fileId:`raw/${rawMain.Name}`}]
+    ]
   }))
   await shared.route('**/media/info?*',route=>route.fulfill({json:{Bytes:200}}))
   await shared.route('**/library/raw-source',route=>{
@@ -119,12 +139,12 @@ try {
   await tv.route('**/library/titles?*',route=>route.fulfill({json:
     folderDeleted || (localOnlyCleanup && route.request().url().includes('side=remote'))?[]:[{Folder:series,RawFolder:series}]
   }))
-  await tv.route('**/movies/transfer/preview',route=>route.fulfill({json:route.request().postDataJSON().tree==='raw'?{
-    Files:folderDeleted?[]:episodes,Existing:!localOnlyCleanup && uploads[0].Finished?[episodes[0]]:[],Fingerprint:'season'
-  }:{
-    Files:encoded?[encodedEpisode]:[],Existing:encodedUploaded?[encodedEpisode]:[],Fingerprint:'compressed-season',
-    Renamed:encodedUploaded?[{LocalName:encodedEpisode.Name,RemoteName:encodedEpisode.Name,Verified:true}]:[]
-  }}))
+  await tv.route(titleDetailRoute,route=>titleDetail(route,{
+    raw:folderDeleted?[]:episodes.map((file,index)=>[file,index===0 && !localOnlyCleanup && uploads[0].Finished?file:undefined]),
+    compressed:encoded?[[encodedEpisode,encodedUploaded?encodedEpisode:undefined,
+      encodedUploaded?{Verified:true}:undefined,{kind:'recorded',fileId:`raw/${episodes[3].Name}`}]]:[],
+    rawFingerprint:'season',compressedFingerprint:'compressed-season',empty:folderDeleted
+  }))
   await tv.goto(`${url}/#files/${encodeURIComponent('local/'+root)}`)
   const running=tv.locator('.transfer-row.running')
   await running.locator('[role=progressbar][aria-valuenow="43"]').waitFor()
@@ -212,34 +232,34 @@ try {
   await tvTabs.getByRole('button',{name:'Raw',exact:true}).click()
   await tv.getByRole('button',{name:'Not on Jellyfin'}).click()
   await tv.getByText('Local folder cleanup',{exact:true}).click()
-  await tv.route('**/library/backup',route=>route.fulfill({json:localOnlyCleanup
-    ? {Status:'local-only',Fingerprint:'unbacked-folder',Folders:[root,`compressed/tv/${series}`]}
-    : route.request().postDataJSON().discardFinderMetadata
-    ? {Status:'verified',Files:4,IgnoredFiles:1,Fingerprint:'verified-folder'}
-    : {Status:'different',Problem:'.DS_Store is missing from Jellyfin.',IgnoredFiles:1}}))
+  const folders=[root,`compressed/tv/${series}`]
+  await tv.route('**/library/backup',route=>{
+    assert.deepEqual(route.request().postDataJSON(),{kind:'tv',folder:series,remoteRaw:series,remoteCompressed:series,wholeTitle:true})
+    return route.fulfill({json:localOnlyCleanup
+      ? {Status:'local-only',Fingerprint:'unbacked-folder',Folders:folders}
+      : {Status:'verified',Files:4,IgnoredFiles:1,Fingerprint:'verified-folder',Folders:folders}})
+  })
   await tv.route('**/library/remove-folder',route=>{
     assert.deepEqual(route.request().postDataJSON(),localOnlyCleanup?{
-      kind:'tv',tree:'raw',folder:series,remoteRaw:series,withoutBackup:true,fingerprint:'unbacked-folder',permanent:true
+      kind:'tv',folder:series,remoteRaw:series,remoteCompressed:series,wholeTitle:true,withoutBackup:true,fingerprint:'unbacked-folder',permanent:true
     }:{
-      kind:'tv',tree:'raw',folder:series,remoteRaw:series,discardFinderMetadata:true,fingerprint:'verified-folder',permanent:true
+      kind:'tv',folder:series,remoteRaw:series,remoteCompressed:series,wholeTitle:true,fingerprint:'verified-folder',permanent:true
     })
     folderDeleted=true
     return route.fulfill({status:204})
   })
   await tv.getByRole('button',{name:'Check Jellyfin'}).click()
-  await tv.getByText('.DS_Store is missing from Jellyfin.',{exact:true}).waitFor()
-  await tv.getByRole('button',{name:'Verify without ignored files'}).click()
   await tv.getByText('4 files verified on Jellyfin').waitFor()
-  const removeFolder=tv.getByRole('button',{name:'Delete local folder'})
-  const folderDialog=tv.getByRole('dialog',{name:'Delete local folder'})
+  const removeFolder=tv.getByRole('button',{name:'Delete local title'})
+  const folderDialog=tv.getByRole('dialog',{name:'Delete local title'})
   await removeFolder.click()
   await folderDialog.getByText('Local ignored files will be discarded without a backup.').waitFor()
   await fits(tv)
-  await folderDialog.getByRole('button',{name:'Keep folder'}).click()
+  await folderDialog.getByRole('button',{name:'Keep title'}).click()
   assert.equal(folderDeleted,false)
   await removeFolder.click()
   await folderDialog.getByRole('button',{name:'Delete permanently'}).click()
-  await tv.getByText('Deleted local raw folder').waitFor()
+  await tv.getByText('Deleted the entire local title').waitFor()
   await tv.getByText('No matching local files missing from Jellyfin.').waitFor()
   assert.equal(await removeFolder.count(),0)
   folderDeleted=false
@@ -313,12 +333,10 @@ try {
     posterUploaded=true
     return route.fulfill({json:{taskID:100}})
   })
-  await phone.route('**/movies/transfer/preview',route=>route.fulfill({json:{
-    Host:'jellyfin.example',Fingerprint:'browser-test',
-    Files:[],
-    Existing:route.request().postDataJSON().tree==='raw'?[]:[{Name:'Remote feature.mp4',Bytes:123,Modified:1700000000000,Revision:'remote-file'},
-      {Name:'poster.jpg',Bytes:30,Modified:1700000000000,Revision:'poster'}]
-  }}))
+  await phone.route(titleDetailRoute,route=>titleDetail(route,{
+    compressed:[[undefined,{Name:'Remote feature.mp4',Bytes:123,Modified:1700000000000,Revision:'remote-file'}],
+      [undefined,{Name:'poster.jpg',Bytes:30,Modified:1700000000000,Revision:'poster'}]]
+  }))
   await phone.route('**/library/poster', route=>{
     cachedPoster=true
     return route.fulfill({status:204})
@@ -465,7 +483,7 @@ try {
   await phone.getByText('Poster upload queued.').or(phone.getByText('Poster already on Jellyfin.')).waitFor()
   assert.equal(phone.url(),titleURL)
   await phone.click('nav .library')
-  await phone.unroute('**/movies/transfer/preview')
+  await phone.unroute(titleDetailRoute)
   await libraryTabs.getByRole('button',{name:'Raw',exact:true}).click()
   await local.locator('.movieCard').filter({hasText:'Example'}).click()
   await phone.getByText('Poster already on Jellyfin.').waitFor()
@@ -597,11 +615,10 @@ try {
   await phone.getByRole('button',{name:'Close file information'}).click()
   await phone.locator('.movieHero .eyebrow').getByText('Compressed', {exact:true}).waitFor()
   await phone.getByText('Pending scan', {exact:false}).waitFor()
-  await phone.route('**/movies/transfer/preview', route => route.fulfill({json:{
-    Host:'jellyfin.example', Destination:'/srv/compressed/movie/Example', Fingerprint:'browser-test',
-    Files:route.request().postDataJSON().tree==='raw'?[]:[{Name:'Example.mp4',Bytes:50,Revision:'local'}],
-    Existing:route.request().postDataJSON().tree==='raw'?[]:[{Name:'Example.mp4',Bytes:40,Revision:'remote'}]
-  }}))
+  await phone.route(titleDetailRoute,route=>titleDetail(route,{
+    compressed:[[{Name:'Example.mp4',Bytes:50,Revision:'local'},{Name:'Example.mp4',Bytes:40,Revision:'remote'}]],
+    compressedFingerprint:'browser-test'
+  }))
   await phone.getByRole('button',{name:'Refresh file comparison'}).click()
   await phone.getByRole('button',{name:'Compare copies'}).click()
   const compare=phone.getByRole('dialog',{name:'Local drive · Example'})
@@ -623,13 +640,11 @@ try {
   await phone.getByLabel('Remote filename').fill('Example - 1080p.mp4')
   assert.equal(await queueFiles.isEnabled(),true)
   await fits(phone)
-  await phone.unroute('**/movies/transfer/preview')
-  await phone.route('**/movies/transfer/preview', route => route.fulfill({json:{
-    Host:'jellyfin.example',Fingerprint:'renamed-copy',
-    Files:route.request().postDataJSON().tree==='raw'?[]:[{Name:'Example.mp4',Bytes:50,Revision:'local'}],
-    Existing:route.request().postDataJSON().tree==='raw'?[]:[{Name:'Example - 1080p.mp4',Bytes:50,Revision:'remote'}],
-    Renamed:[{LocalName:'Example.mp4',RemoteName:'Example - 1080p.mp4',Verified:true}]
-  }}))
+  await phone.unroute(titleDetailRoute)
+  await phone.route(titleDetailRoute,route=>titleDetail(route,{
+    compressed:[[{Name:'Example.mp4',Bytes:50,Revision:'local'},{Name:'Example - 1080p.mp4',Bytes:50,Revision:'remote'},{Verified:true}]],
+    compressedFingerprint:'renamed-copy'
+  }))
   await phone.getByRole('button',{name:'Refresh file comparison'}).click()
   await phone.getByText('Verified',{exact:true}).waitFor()
   assert.equal(await phone.getByRole('button',{name:'Download Example - 1080p.mp4'}).count(),0)
@@ -637,7 +652,7 @@ try {
   await compare.getByRole('button',{name:'Replace or rename on Jellyfin'}).click()
   assert.equal(await phone.getByLabel('Remote filename').inputValue(),'Example - 1080p.mp4')
   assert.equal(await queueFiles.isDisabled(),true)
-  await phone.unroute('**/movies/transfer/preview')
+  await phone.unroute(titleDetailRoute)
   await phone.getByRole('button',{name:'Refresh file comparison'}).click()
   await localBox.click()
   await phone.click('button:has-text("Recompress")')
@@ -690,11 +705,10 @@ try {
   await localBox.waitFor()
   const fixtureFolder='Example (2001) [imdbid-tt1234567]'
   await phone.route('**/library/local-only?kind=movie',route=>route.fulfill({json:{[fixtureFolder]:{Raw:0,Compressed:1}}}))
-  await phone.route('**/movies/transfer/preview', route=>{
-    const tree=route.request().postDataJSON().tree
-    const raw=tree==='raw'
-    const file={Name:`${fixtureFolder}.${raw?'mkv':'mp4'}`,Bytes:50,Revision:'local'}
-    return route.fulfill({json:{Fingerprint:'partial-title',Files:[file],Existing:raw?[{...file,Revision:'remote'}]:[]}})
+  await phone.route(titleDetailRoute,route=>{
+    const raw={Name:`${fixtureFolder}.mkv`,Bytes:50,Revision:'local'}
+    return titleDetail(route,{raw:[[raw,{...raw,Revision:'remote'}]],
+      compressed:[[{Name:`${fixtureFolder}.mp4`,Bytes:50,Revision:'local'}]],compressedFingerprint:'partial-title'})
   })
   await phone.click('nav .library')
   await libraryTabs.getByRole('button',{name:'Compressed',exact:true}).click()
@@ -725,7 +739,7 @@ try {
   await phone.getByRole('button',{name:'Back to Library'}).click()
   await local.getByText('1 Compressed local only',{exact:true}).waitFor()
   await phone.getByRole('button',{name:'Local only',exact:true}).click()
-  await phone.unroute('**/movies/transfer/preview')
+  await phone.unroute(titleDetailRoute)
   await phone.unroute('**/library/local-only?kind=movie')
 
   await phone.click('nav .disc')

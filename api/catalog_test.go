@@ -134,6 +134,7 @@ func TestLibraryPoster(t *testing.T) {
 	if got := call(t, h, "GET", "/library/poster?imdb=tt1234567", "", 200); got != poster {
 		t.Fatal(got)
 	}
+	call(t, h, "HEAD", "/api/v1/library/poster?imdb=tt1234567", request, 200)
 	writeTestMedia(t, root, "raw/tv/Example Series (2020) [imdbid-tt1234567]/Season 01/Episode.mkv", "episode")
 	if got := call(t, h, "GET", "/library/titles?side=local&kind=tv", "", 200); !strings.Contains(got, `"HasPoster":true`) {
 		t.Fatal(got)

@@ -31,7 +31,11 @@ type request struct {
 	Replace             []string
 	ffmpeg.Options
 	MakeOptions
+	versioned bool
 }
+
+var errStalePlan = errors.New("preview again before submitting")
+
 type MakeOptions = makemkv.Options
 
 type plan struct {
@@ -96,11 +100,25 @@ func (s server) encode(ctx context.Context, r request, preview bool) (plan, erro
 	if err != nil {
 		return p, err
 	}
+	if r.versioned {
+		p.Targets = []string{out}
+		if targetInfo != nil {
+			p.Existing = []string{out}
+			p.Revisions = map[string]string{out: revision(targetInfo)}
+		}
+		if !preview {
+			confirmed := r.ReplaceRevisions[r.Output]
+			if targetInfo != nil && (!r.Overwrite || confirmed != revision(targetInfo)) ||
+				targetInfo == nil && confirmed != "" {
+				return p, fmt.Errorf("output no longer matches the confirmed replacement: %w", errStalePlan)
+			}
+		}
+	}
 	if targetInfo != nil {
 		if os.SameFile(sourceInfo, targetInfo) {
 			return p, fmt.Errorf("unsafe destination")
 		}
-		if !r.Overwrite {
+		if !r.Overwrite && !r.versioned {
 			return p, fmt.Errorf("output already exists")
 		}
 	}
@@ -217,7 +235,7 @@ func (s server) encode(ctx context.Context, r request, preview bool) (plan, erro
 			if version, _, err := s.fileVersion(r.Output); err == nil && version != "" {
 				probe, _ := detailedProbe(probeCtx, out)
 				if current, _, err := s.fileVersion(r.Output); err == nil && current == version {
-					if err := s.catalog.saveFileDetails("local:"+r.Output, version, probe, link.Options); err != nil {
+					if err := s.catalog.saveDetails("local:"+r.Output, version, probe, link.Options, &r.Input); err != nil {
 						log.Printf("could not record encode details: %v", err)
 					}
 					if r.VersionTag != "" {
@@ -297,8 +315,9 @@ func (s server) disc(r request, preview bool) (plan, error) {
 			p.Revisions = map[string]string{}
 		}
 		p.Revisions[path] = revision(info)
-		if !preview && (tvDisc || r.ReplaceRevisions != nil) && r.ReplaceRevisions[path] != revision(info) {
-			return fmt.Errorf("%s changed; preview and confirm replacement again", path)
+		key := s.replacementPath(r.versioned, path)
+		if !preview && (r.versioned || tvDisc || r.ReplaceRevisions != nil) && r.ReplaceRevisions[key] != revision(info) {
+			return fmt.Errorf("%s changed; preview and confirm replacement again: %w", key, errStalePlan)
 		}
 		return nil
 	}
@@ -344,8 +363,8 @@ func (s server) disc(r request, preview bool) (plan, error) {
 				}
 				for _, file := range partials {
 					p.Incomplete = append(p.Incomplete, file.path)
-					if !preview && !slices.Contains(r.Replace, file.path) {
-						return plan{}, fmt.Errorf("incomplete rip %s; preview and confirm removal before retrying", file.path)
+					if !preview && !slices.Contains(r.Replace, s.replacementPath(r.versioned, file.path)) {
+						return plan{}, fmt.Errorf("incomplete rip %s; preview and confirm removal before retrying: %w", file.path, errStalePlan)
 					}
 					if err := confirmFile(file.path, file.info); err != nil {
 						return plan{}, err
@@ -358,8 +377,8 @@ func (s server) disc(r request, preview bool) (plan, error) {
 				}
 				if original != nil {
 					p.Existing = append(p.Existing, target)
-					if !preview && !slices.Contains(r.Replace, target) {
-						return plan{}, fmt.Errorf("%s already exists on disk; preview and confirm replacement", target)
+					if !preview && !slices.Contains(r.Replace, s.replacementPath(r.versioned, target)) {
+						return plan{}, fmt.Errorf("%s already exists on disk; preview and confirm replacement: %w", target, errStalePlan)
 					}
 					if err := confirmFile(target, original); err != nil {
 						return plan{}, err
@@ -464,12 +483,24 @@ func (s server) disc(r request, preview bool) (plan, error) {
 		}
 		p.specs = append(p.specs, spec)
 	}
+	if r.versioned && !preview && len(r.ReplaceRevisions) != len(p.Revisions) {
+		return plan{}, fmt.Errorf("the replacement list changed: %w", errStalePlan)
+	}
 	p.Command = p.Commands[0]
 	if len(p.specs) == 1 {
 		p.Commands = nil
 		p.Label = p.specs[0].Label
 	}
 	return p, nil
+}
+
+func (s server) replacementPath(versioned bool, name string) string {
+	if versioned {
+		if relative, err := filepath.Rel(s.root, name); err == nil {
+			return filepath.ToSlash(relative)
+		}
+	}
+	return name
 }
 
 func existingTitle(target string) (os.FileInfo, error) {

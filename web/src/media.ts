@@ -129,7 +129,13 @@ export async function request<T>(url: string, method = 'GET', body?: unknown, si
     headers: body ? {'Content-Type':'application/json'} : {},
     signal: signal ?? (method === 'GET' ? AbortSignal.timeout(20000) : undefined)
   })
-  if (!response.ok) throw Error((await response.text()).trim() || response.statusText)
+  if (!response.ok) {
+    if(response.headers.get('Content-Type')?.includes('application/json')) {
+      const result=await response.json()
+      throw Error(result.error?.message || response.statusText)
+    }
+    throw Error((await response.text()).trim() || response.statusText)
+  }
   return response.status === 204 ? undefined as T : response.json()
 }
 

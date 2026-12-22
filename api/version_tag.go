@@ -140,6 +140,7 @@ func (s server) saveVersionMove(tx *sql.Tx, in versionTagRequest, target string,
 		args  []any
 	}{
 		{`UPDATE OR REPLACE file_details SET location=? WHERE location=? AND revision=?`, []any{to, from, in.Revision}},
+		{`UPDATE file_details SET raw_source=? WHERE raw_source=?`, []any{target, in.Path}},
 		{`UPDATE OR REPLACE raw_titles SET path=? WHERE path=? AND revision=?`, []any{target, in.Path, in.Revision}},
 		{`UPDATE raw_titles SET output=? WHERE output=?`, []any{target, in.Path}},
 		{`UPDATE OR REPLACE raw_source_choices SET output=? WHERE output=?`, []any{target, in.Path}},

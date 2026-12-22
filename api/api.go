@@ -47,7 +47,14 @@ func (s server) routes() http.Handler {
 		s.movieRoutes(mux)
 	}
 	files, _ := fs.Sub(panel, "panel")
-	mux.Handle("GET /", http.FileServerFS(files))
+	static := http.FileServerFS(files)
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		if isV1(w) {
+			http.NotFound(w, r)
+			return
+		}
+		static.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("GET /storage", s.storage)
 	mux.HandleFunc("GET /files", s.files)
 	mux.HandleFunc("POST /omdb/search", s.searchOMDB)
@@ -150,6 +157,7 @@ func (s server) routes() http.Handler {
 		w.WriteHeader(204)
 	})
 	mux.HandleFunc("GET /progress", s.progress)
+	versioned := s.v1Routes(mux)
 	// Accept any hostname. Cross-origin browser writes require development mode.
 	protected := http.NewCrossOriginProtection().Handler(mux)
 	dev := os.Getenv("PANEL_DEV") == "1"
@@ -158,6 +166,14 @@ func (s server) routes() http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+		if r.URL.Path == "/api/v1" {
+			http.Redirect(w, r, "/api/v1/", http.StatusPermanentRedirect)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			versioned.ServeHTTP(w, r)
+			return
+		}
 		if dev {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 			if r.Method == http.MethodOptions {
@@ -186,17 +202,26 @@ func (s server) submit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "expected one JSON object", 400)
 		return
 	}
-	preview := r.URL.Path == "/preview"
+	preview := r.URL.Path == "/preview" || r.URL.Path == "/jobs/preview"
+	req.versioned = isV1(w)
 	if req.Tool == "makemkv" && !preview && !req.Replay && !s.live {
 		http.Error(w, "live MakeMKV disabled; select replay or preview", 403)
 		return
 	}
 	p, err := s.plan(r.Context(), req, preview)
 	if err != nil {
-		http.Error(w, err.Error(), 400)
+		status := http.StatusBadRequest
+		if req.versioned && errors.Is(err, errStalePlan) {
+			status = http.StatusConflict
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 	if preview {
+		if isV1(w) {
+			respond(w, s.previewView(p))
+			return
+		}
 		respond(w, p)
 		return
 	}
@@ -205,7 +230,7 @@ func (s server) submit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 503)
 		return
 	}
-	respond(w, map[string]any{"taskID": ids[0], "taskIDs": ids})
+	respondSubmission(w, ids, map[string]any{"taskID": ids[0], "taskIDs": ids})
 }
 
 func (s server) progress(w http.ResponseWriter, r *http.Request) {
@@ -215,11 +240,19 @@ func (s server) progress(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown task", 404)
 		return
 	}
+	writeProgress(w, updates, false)
+}
+
+func writeProgress(w http.ResponseWriter, updates <-chan jobs.State, versioned bool) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	rc := http.NewResponseController(w)
 	for state := range updates {
-		data, err := json.Marshal(state)
+		var snapshot any = state
+		if versioned {
+			snapshot = jobView(state)
+		}
+		data, err := json.Marshal(snapshot)
 		if err != nil {
 			return
 		}
@@ -277,7 +310,11 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	srv := &http.Server{Addr: "0.0.0.0:8080", ReadHeaderTimeout: 5 * time.Second,
+	address := os.Getenv("PANEL_LISTEN_ADDR")
+	if address == "" {
+		address = "0.0.0.0:8080"
+	}
+	srv := &http.Server{Addr: address, ReadHeaderTimeout: 5 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	listener, err := net.Listen("tcp4", srv.Addr)
 	if err != nil {
@@ -298,7 +335,7 @@ func main() {
 	}
 	srv.Handler = s.routes()
 	log.Printf("Movie catalog: %s", path)
-	log.Printf("Panel listening on %s (all IPv4 interfaces, no login) • media root: %s • live MakeMKV: %t", srv.Addr, root, s.live)
+	log.Printf("Panel listening on %s (no login) • media root: %s • live MakeMKV: %t", listener.Addr(), root, s.live)
 	go func() {
 		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Print(err)

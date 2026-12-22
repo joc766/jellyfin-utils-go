@@ -147,7 +147,7 @@ func (s server) tmdbGallery(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	if r.Method == http.MethodGet {
+	if r.Method != http.MethodPost {
 		respond(w, images)
 		return
 	}

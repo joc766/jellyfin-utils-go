@@ -43,6 +43,10 @@ func (c *catalog) fileDetails(location, revision string) (fileDetails, error) {
 }
 
 func (c *catalog) saveFileDetails(location, revision string, probe json.RawMessage, options *ffmpeg.Options) error {
+	return c.saveDetails(location, revision, probe, options, nil)
+}
+
+func (c *catalog) saveDetails(location, revision string, probe json.RawMessage, options *ffmpeg.Options, rawSource *string) error {
 	var encoding any
 	if options != nil {
 		data, err := json.Marshal(options)
@@ -55,11 +59,12 @@ func (c *catalog) saveFileDetails(location, revision string, probe json.RawMessa
 	if len(probe) > 0 {
 		details = string(probe)
 	}
-	_, err := c.db.Exec(`INSERT INTO file_details(location,revision,probe,encoding) VALUES(?,?,?,?)
+	_, err := c.db.Exec(`INSERT INTO file_details(location,revision,probe,encoding,raw_source) VALUES(?,?,?,?,?)
 		ON CONFLICT(location) DO UPDATE SET revision=excluded.revision,
 		probe=coalesce(excluded.probe, CASE WHEN revision=excluded.revision THEN probe END),
-		encoding=coalesce(excluded.encoding, CASE WHEN revision=excluded.revision THEN encoding END)`,
-		location, revision, details, encoding)
+		encoding=coalesce(excluded.encoding, CASE WHEN revision=excluded.revision THEN encoding END),
+		raw_source=coalesce(excluded.raw_source, CASE WHEN revision=excluded.revision THEN raw_source END)`,
+		location, revision, details, encoding, rawSource)
 	return err
 }
 

@@ -108,6 +108,77 @@ func (p transferPlan) fingerprint() string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
+type transferPreview struct {
+	transferPlan
+	Encoded                 map[string]string `json:",omitempty"`
+	RawSources              map[string]string `json:",omitempty"`
+	Fingerprint             string
+	Existing                []transferFile
+	Renamed                 []uploadMatch `json:",omitempty"`
+	LocalError, RemoteError string
+}
+
+// Decorate the same inventory used for submission. Capture the fingerprint
+// before adding display metadata so both entry points approve identical plans.
+func (s server) previewTransfer(ctx context.Context, p transferPlan, folder, remoteFolder string, localErr, remoteErr error, compareCopies bool) (transferPreview, error) {
+	result := transferPreview{transferPlan: p, Fingerprint: p.fingerprint(), Existing: []transferFile{}}
+	if remoteErr == nil {
+		var files []transferFile
+		files, remoteErr = p.remoteFiles(ctx)
+		if files != nil {
+			result.Existing = files
+		}
+	}
+	localDir := path.Join(p.Tree, p.Library, folder)
+	if localErr != nil {
+		result.LocalError = localErr.Error()
+	}
+	if remoteErr != nil {
+		result.RemoteError = remoteErr.Error()
+	}
+	if s.catalog == nil {
+		return result, nil
+	}
+	if localErr == nil && remoteErr == nil {
+		matches, err := s.renamedUploads(ctx, p, localDir, result.Existing, compareCopies)
+		if err != nil {
+			log.Printf("could not check renamed uploads: %v", err)
+		}
+		result.Renamed = matches
+	}
+	s.catalog.tagFiles("local:"+localDir, p.Library, folder, p.Files)
+	s.catalog.tagFiles(remoteKey(p, p.Destination), p.Library, remoteFolder, result.Existing)
+	if localErr != nil {
+		return result, nil
+	}
+	if p.Tree == "raw" {
+		links, err := s.rawRecords(localDir)
+		if err != nil {
+			log.Printf("reading encode relationships: %v", err)
+		}
+		result.Encoded = map[string]string{}
+		for _, file := range p.Files {
+			if link := links[localDir+"/"+file.Name]; link.Output != "" && link.Revision == file.Revision {
+				result.Encoded[link.Path] = link.Output
+			}
+		}
+		return result, nil
+	}
+	sources, err := s.catalog.rawSourceChoices(localDir, p.Files)
+	if err != nil {
+		return result, fmt.Errorf("could not load raw source choices: %w", err)
+	}
+	result.RawSources = sources
+	scores, err := s.vmafScores(localDir)
+	if err != nil {
+		log.Printf("reading VMAF scores: %v", err)
+	}
+	for i := range p.Files {
+		p.Files[i].VMAF = scores[localDir+"/"+p.Files[i].Name]
+	}
+	return result, nil
+}
+
 var sshName = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
 
 func (s server) planTransfer(folder, tree, library string) (transferPlan, error) {
@@ -614,7 +685,6 @@ func (s server) transfer(w http.ResponseWriter, r *http.Request) {
 		in.RemoteFolder = in.Folder
 	}
 	p, localErr, remoteErr := s.transferInventory(in.Folder, in.RemoteFolder, in.Tree, in.Library)
-	fingerprint := p.fingerprint()
 	if r.URL.Path == "/movies/transfer/preview" {
 		if p.Tree == "" {
 			http.Error(w, localErr.Error(), 400)
@@ -622,72 +692,13 @@ func (s server) transfer(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
-		existing := []transferFile{}
-		if remoteErr == nil {
-			existing, remoteErr = p.remoteFiles(ctx)
+		result, err := s.previewTransfer(ctx, p, in.Folder, in.RemoteFolder, localErr, remoteErr, in.CompareCopies)
+		if err != nil {
+			log.Print(err)
+			http.Error(w, "Could not load raw source choices", 500)
+			return
 		}
-		if existing == nil {
-			existing = []transferFile{}
-		}
-		var localMessage, remoteMessage string
-		var names []uploadMatch
-		if localErr == nil && remoteErr == nil {
-			matches, err := s.renamedUploads(ctx, p, path.Join(p.Tree, p.Library, in.Folder), existing, in.CompareCopies)
-			names = matches
-			if err != nil {
-				log.Printf("could not check renamed uploads: %v", err)
-			}
-		}
-		if localErr != nil {
-			localMessage = localErr.Error()
-		}
-		if remoteErr != nil {
-			remoteMessage = remoteErr.Error()
-		}
-		var encoded, sources map[string]string
-		if p.Tree == "raw" && s.catalog != nil && localErr == nil {
-			root := path.Join(p.Tree, p.Library, in.Folder)
-			links, err := s.rawRecords(root)
-			if err != nil {
-				log.Printf("reading encode relationships: %v", err)
-			}
-			encoded = map[string]string{}
-			for _, file := range p.Files {
-				if link := links[root+"/"+file.Name]; link.Output != "" && link.Revision == file.Revision {
-					encoded[link.Path] = link.Output
-				}
-			}
-		}
-		// Display metadata is separate from the transfer fingerprint.
-		if s.catalog != nil {
-			s.catalog.tagFiles("local:"+path.Join(p.Tree, p.Library, in.Folder), p.Library, in.Folder, p.Files)
-			s.catalog.tagFiles(remoteKey(p, p.Destination), p.Library, in.RemoteFolder, existing)
-			if p.Tree == "compressed" && localErr == nil {
-				root := path.Join(p.Tree, p.Library, in.Folder)
-				choices, err := s.catalog.rawSourceChoices(root, p.Files)
-				if err != nil {
-					http.Error(w, "Could not load raw source choices", 500)
-					return
-				}
-				sources = choices
-				scores, err := s.vmafScores(root)
-				if err != nil {
-					log.Printf("reading VMAF scores: %v", err)
-				}
-				for i := range p.Files {
-					p.Files[i].VMAF = scores[root+"/"+p.Files[i].Name]
-				}
-			}
-		}
-		respond(w, struct {
-			transferPlan
-			Encoded                 map[string]string `json:",omitempty"`
-			RawSources              map[string]string `json:",omitempty"`
-			Fingerprint             string
-			Existing                []transferFile
-			Renamed                 []uploadMatch `json:",omitempty"`
-			LocalError, RemoteError string
-		}{p, encoded, sources, fingerprint, existing, names, localMessage, remoteMessage})
+		respond(w, result)
 		return
 	}
 	if localErr != nil {
@@ -698,7 +709,7 @@ func (s server) transfer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, remoteErr.Error(), 400)
 		return
 	}
-	if in.Fingerprint != fingerprint {
+	if in.Fingerprint != p.fingerprint() {
 		http.Error(w, "Files or destination changed; preview again", 409)
 		return
 	}
@@ -733,5 +744,5 @@ func (s server) transfer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 409)
 		return
 	}
-	respond(w, map[string]any{"taskID": ids[0], "taskIDs": ids})
+	respondSubmission(w, ids, map[string]any{"taskID": ids[0], "taskIDs": ids})
 }

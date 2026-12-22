@@ -24,6 +24,13 @@ func folderCleanupFingerprint(p transferPlan, found []backupInventory, discardFi
 	}{p.Host, p.User, p.Destination, found, discardFinderMetadata, withoutBackup})
 }
 
+func wholeCleanupFingerprint(p transferPlan, found []backupInventory, ignored []string) string {
+	return backupDigest(struct {
+		Snapshot string
+		Ignored  []string
+	}{folderCleanupFingerprint(p, found, true, false), ignored})
+}
+
 func remoteTitleAbsent(ctx context.Context, p transferPlan, in backupRequest) (bool, error) {
 	// Check both libraries, including empty folders and alternate names with
 	// the same IMDb ID. A failed or inaccessible listing is never absence.
@@ -116,7 +123,7 @@ func (s server) removeFolder(w http.ResponseWriter, r *http.Request) {
 	}
 	var in folderRemovalRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in); err != nil ||
-		!in.valid() || in.Tree == "" || !in.Permanent || in.Fingerprint == "" ||
+		!in.valid() || !in.cleanup() || !in.Permanent || in.Fingerprint == "" ||
 		(in.WithoutBackup && in.DiscardFinderMetadata) {
 		http.Error(w, "Check the local folder and confirm permanent deletion", 400)
 		return
@@ -137,6 +144,9 @@ func (s server) removeCheckedFolder(ctx context.Context, in folderRemovalRequest
 	}
 	if in.WithoutBackup {
 		return s.removeUnbackedTitle(ctx, p, in)
+	}
+	if in.WholeTitle {
+		return s.removeVerifiedTitle(ctx, p, in)
 	}
 	rel := path.Join(in.Tree, in.Kind, in.Folder)
 	local, err := s.path(rel)
@@ -176,6 +186,46 @@ func (s server) removeCheckedFolder(ctx context.Context, in folderRemovalRequest
 	}
 	if status.Status != "verified" {
 		return fmt.Errorf("every file must have a verified copy on Jellyfin")
+	}
+	return s.removeSnapshotFolders(found)
+}
+
+func (s server) removeVerifiedTitle(ctx context.Context, p transferPlan, in folderRemovalRequest) error {
+	ignored := s.ignoredFiles()
+	found, err := s.backupSnapshot(ctx, p, in.backupRequest)
+	if err != nil {
+		return fmt.Errorf("could not recheck the title: %w", err)
+	}
+	if len(found) == 0 || wholeCleanupFingerprint(p, found, ignored) != in.Fingerprint {
+		return fmt.Errorf("the local title or its Jellyfin backup changed; check it again")
+	}
+	var protected []string
+	for _, tree := range []string{"raw", "compressed"} {
+		protected = append(protected, filepath.Join(s.root, tree, in.Kind, in.Folder))
+	}
+	for _, pair := range found {
+		protected = append(protected, filepath.Join(s.root, pair.Pair.Local),
+			"ssh://"+p.Host+":"+path.Join(p.Destination, pair.Pair.Remote))
+	}
+	release, err := s.queue.ReservePaths(protected...)
+	if err != nil {
+		return err
+	}
+	defer release()
+	found, err = s.backupSnapshot(ctx, p, in.backupRequest)
+	if err != nil || wholeCleanupFingerprint(p, found, s.ignoredFiles()) != in.Fingerprint {
+		return fmt.Errorf("the local title or its Jellyfin backup changed; check it again")
+	}
+	contents, _ := titleCleanupContents(found, ignored)
+	if len(contents) != 0 && !backupShapeMatches(contents, true) {
+		return fmt.Errorf("the local title or its Jellyfin backup changed; check it again")
+	}
+	_, status, err := s.catalog.planBackupHashes(ctx, p, contents)
+	if err != nil {
+		return err
+	}
+	if status.Status != "verified" {
+		return fmt.Errorf("every non-ignored file must have a verified copy on Jellyfin")
 	}
 	return s.removeSnapshotFolders(found)
 }

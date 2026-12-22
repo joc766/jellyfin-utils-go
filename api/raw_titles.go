@@ -57,6 +57,9 @@ func (s server) moveRawTitle(from, to, version string) {
 	if to == "" {
 		_, err = s.catalog.db.Exec("DELETE FROM raw_titles WHERE path=?", from)
 	} else {
+		if _, err := s.catalog.db.Exec(`UPDATE file_details SET raw_source=? WHERE raw_source=?`, to, from); err != nil {
+			log.Printf("recording encode source move: %v", err)
+		}
 		var origin string
 		if numberedPath.MatchString(from) {
 			origin = from

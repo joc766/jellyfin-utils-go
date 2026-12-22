@@ -180,7 +180,7 @@ func (s server) libraryTitles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	side := r.URL.Query().Get("side")
-	titles := map[string]libraryTitle{}
+	var titles map[string]libraryTitle
 	switch side {
 	case "local":
 		var err error
@@ -190,49 +190,17 @@ func (s server) libraryTitles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "remote":
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
 		p, err := s.remoteLocation("")
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-		defer cancel()
-		out, err := p.ssh(ctx, nil, remotePathCheck+`
-for tree in raw compressed; do
-  dir=$1/$tree/$2
-  check_path "$dir" "$1"
-  [ -d "$dir" ] || continue
-  for folder in "$dir"/*; do
-    [ -d "$folder" ] && [ ! -L "$folder" ] || continue
-    artwork=
-    for name in "$folder"/poster.* "$folder"/cover.* "$folder"/folder.* "$folder"/*-poster.*; do
-      case "$name" in *.jpg|*.jpeg|*.png|*.webp)
-        if [ -f "$name" ] && [ ! -L "$name" ]; then artwork=${name##*/}; break; fi ;;
-      esac
-    done
-    thumb=
-    for name in "$folder"/thumb.* "$folder"/thumbnail.* "$folder"/landscape.* "$folder"/*-thumb.*; do
-      case "$name" in *.jpg|*.jpeg|*.png|*.webp)
-        if [ -f "$name" ] && [ ! -L "$name" ]; then thumb=${name##*/}; break; fi ;;
-      esac
-    done
-    printf '%s\0%s\0%s\0%s\0' "$tree" "${folder##*/}" "$artwork" "$thumb"
-  done
-done
-`, p.Destination, kind)
+		titles, err = p.remoteLibraryTitles(ctx, kind)
 		if err != nil {
 			http.Error(w, err.Error(), 502)
 			return
-		}
-		if out != "" {
-			parts := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
-			if len(parts)%4 != 0 {
-				http.Error(w, "Invalid remote title listing", 502)
-				return
-			}
-			for i := 0; i < len(parts); i += 4 {
-				addLibraryFolder(titles, parts[i], kind, parts[i+1], parts[i+2], parts[i+3], false, false)
-			}
 		}
 	default:
 		http.Error(w, "Choose Local or Remote", 400)
@@ -271,6 +239,46 @@ done
 		return strings.Compare(strings.ToLower(a.Folder), strings.ToLower(b.Folder))
 	})
 	respond(w, result)
+}
+
+func (p transferPlan) remoteLibraryTitles(ctx context.Context, kind string) (map[string]libraryTitle, error) {
+	out, err := p.ssh(ctx, nil, remotePathCheck+`
+for tree in raw compressed; do
+  dir=$1/$tree/$2
+  check_path "$dir" "$1"
+  [ -d "$dir" ] || continue
+  for folder in "$dir"/*; do
+    [ -d "$folder" ] && [ ! -L "$folder" ] || continue
+    artwork=
+    for name in "$folder"/poster.* "$folder"/cover.* "$folder"/folder.* "$folder"/*-poster.*; do
+      case "$name" in *.jpg|*.jpeg|*.png|*.webp)
+        if [ -f "$name" ] && [ ! -L "$name" ]; then artwork=${name##*/}; break; fi ;;
+      esac
+    done
+    thumb=
+    for name in "$folder"/thumb.* "$folder"/thumbnail.* "$folder"/landscape.* "$folder"/*-thumb.*; do
+      case "$name" in *.jpg|*.jpeg|*.png|*.webp)
+        if [ -f "$name" ] && [ ! -L "$name" ]; then thumb=${name##*/}; break; fi ;;
+      esac
+    done
+    printf '%s\0%s\0%s\0%s\0' "$tree" "${folder##*/}" "$artwork" "$thumb"
+  done
+done
+`, p.Destination, kind)
+	if err != nil {
+		return nil, err
+	}
+	titles := map[string]libraryTitle{}
+	if out != "" {
+		parts := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
+		if len(parts)%4 != 0 {
+			return nil, fmt.Errorf("invalid remote title listing")
+		}
+		for i := 0; i < len(parts); i += 4 {
+			addLibraryFolder(titles, parts[i], kind, parts[i+1], parts[i+2], parts[i+3], false, false)
+		}
+	}
+	return titles, nil
 }
 
 func (s server) libraryArtwork(w http.ResponseWriter, r *http.Request) {

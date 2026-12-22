@@ -501,6 +501,16 @@ func (q *Queue) Subscribe(ctx context.Context, id int) <-chan State {
 	return ch
 }
 
+// Snapshot reads a job's current state, including live elapsed time.
+func (q *Queue) Snapshot(id int) (State, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if t := q.tasks[id]; t != nil {
+		return t.snapshot(time.Now()), true
+	}
+	return State{}, false
+}
+
 func (q *Queue) List() []State {
 	q.mu.Lock()
 	defer q.mu.Unlock()

@@ -252,5 +252,5 @@ func (s server) queueDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 409)
 		return
 	}
-	respond(w, map[string]int{"taskID": ids[0]})
+	respondSubmission(w, ids, map[string]int{"taskID": ids[0]})
 }

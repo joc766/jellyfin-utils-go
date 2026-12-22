@@ -221,7 +221,7 @@ func (c *catalog) omdbPosterByIMDb(id string) ([]byte, error) {
 }
 
 func (s server) libraryPoster(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	if r.Method != http.MethodPost {
 		id, art := r.URL.Query().Get("imdb"), artworkSlot(r.URL.Query().Get("art"))
 		if !posterIMDb.MatchString(id) || !validArtworkSlot(art) {
 			http.NotFound(w, r)

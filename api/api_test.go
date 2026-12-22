@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/joc766/jellyfin-utils-go/client"
 	"github.com/joc766/jellyfin-utils-go/ffmpeg"
 	"github.com/joc766/jellyfin-utils-go/jobs"
 	"github.com/joc766/jellyfin-utils-go/makemkv"
@@ -413,6 +414,42 @@ func TestEncodeAPI(t *testing.T) {
 		t.Fatalf("encoded version tag = %q, %v", tag, err)
 	}
 	call(t, h, "POST", "/queue", twoPass, 400)
+
+	server := httptest.NewServer(h)
+	defer server.Close()
+	native, err := client.New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec map[string]any
+	if err := json.Unmarshal([]byte(twoPass), &spec); err != nil {
+		t.Fatal(err)
+	}
+	var review client.Plan
+	if err := native.Call(t.Context(), "POST", "/api/v1/jobs/preview", spec, &review); err != nil ||
+		!slices.Equal(review.Existing, []string{tagged}) || review.Revisions[tagged] == "" {
+		t.Fatalf("replacement review: %+v %v", review, err)
+	}
+	spec["overwrite"] = true
+	spec["replaceRevisions"] = map[string]string{tagged: "stale"}
+	err = native.Call(t.Context(), "POST", "/api/v1/jobs", spec, nil)
+	var conflict *client.APIError
+	if !errors.As(err, &conflict) || conflict.Status != http.StatusConflict || len(s.queue.List()) != 2 {
+		t.Fatalf("stale replacement should not enqueue: %v", err)
+	}
+	spec["replaceRevisions"] = review.Revisions
+	var accepted client.Submission
+	if err := native.Call(t.Context(), "POST", "/api/v1/jobs", spec, &accepted); err != nil || len(accepted.JobIDs) != 1 {
+		t.Fatalf("confirmed replacement: %+v %v", accepted, err)
+	}
+	if err := native.Watch(t.Context(), accepted.JobIDs[0], func(job client.Job) error {
+		if job.Finished && job.Status != "completed" {
+			return errors.New(job.Error)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestTwoPassCleanup(t *testing.T) {

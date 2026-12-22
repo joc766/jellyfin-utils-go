@@ -2,8 +2,8 @@
   import { ArrowDownToLine, Check, ChevronDown, ChevronRight, Folder, HardDrive, Info, ListFilter, RefreshCw, Search, Server, Upload } from '@lucide/svelte'
   import { tick, untrack } from 'svelte'
   import { bytes, fileStatus, folderTransferGroups, request, titleJobs, type Job, type MovieFile } from './media'
-  import { artwork, basename, dirname, fileLabel, filenameOrder, matchesFileJob, missingVideo, nextFileAction, titleFiles, descriptors, findTitle, reviewable, type Entry, trees, versionName, video,
-    scoreLabel, isLocalSource, versionPath, type FileVersion, type Inventory, type Preview, type TitleFile, type Tree } from './title-files'
+  import { artwork, basename, dirname, fileLabel, filenameOrder, matchesFileJob, missingVideo, nextFileAction, titleFileView, reviewable, trees, versionName, video,
+    scoreLabel, isLocalSource, versionPath, type FileVersion, type Inventory, type TitleDetail, type TitleFile, type Tree } from './title-files'
   import FileInfo from './FileInfo.svelte'
   import QualityTest from './QualityTest.svelte'
   import RemoveFile from './RemoveFile.svelte'
@@ -17,13 +17,10 @@
     library?:string;initialTree?:Tree;records?:MovieFile[];onChange?:()=>void
   }=$props()
 
-  let localTitle=$state.raw<Entry>()
-  let remoteTitle=$state.raw<Entry>()
-  let ready=$state(false)
-  let inventories=$state.raw<Inventory[]>([])
+  let detail=$state.raw<TitleDetail>()
+  let inventoryError=$state('')
   let loading=$state(true)
   let refreshing=$state(0)
-  let folderRevision=$state(0)
   let busy=$state(false)
   let notice=$state('')
   let error=$state('')
@@ -32,18 +29,18 @@
   let tree=$state<Tree>()
   type Side='local'|'remote'
   let selected=$state<{id:string;side:Side;tree:Tree;path:string;revision:string}>()
-  let cleanupTree=$state<Tree>()
   let editor=$state<{key:string;name:string;replaceRevision:string}>()
   let uploadName=$state<HTMLInputElement>()
 
-  const related=$derived(titleJobs(jobs,library,folder,localTitle?.RawFolder,localTitle?.CompressedFolder,
-    remoteTitle?.RawFolder,remoteTitle?.CompressedFolder))
+  const currentDetail=$derived(detail?.folder===folder && detail.kind===library?detail:undefined)
+  const related=$derived(titleJobs(jobs,library,folder,...(currentDetail?.inventories.flatMap(i=>[i.localFolder,i.remoteFolder]) ?? [])))
   const transfers=$derived(related.filter(job=>job.Media?.Kind==='transfer' || job.Media?.Kind==='download'))
   const liveJobs=$derived(related.filter(job=>!job.Finished))
   const completion=$derived(related.filter(job=>job.Finished).map(job=>job.ID).join(','))
-  const transferCompletion=$derived(transfers.filter(job=>job.Finished).map(job=>job.ID).join(','))
   const batches=$derived(folderTransferGroups(transfers))
-  const files=$derived(titleFiles(inventories,records,related))
+  const view=$derived(currentDetail?titleFileView(currentDetail,records):{inventories:[],files:[]})
+  const inventories=$derived(view.inventories)
+  const files=$derived(view.files)
   const activeTree=$derived(tree ?? initialTree)
   const rawSources=$derived([...new Set(files.flatMap(row=>row.raw && isLocalSource(row.raw)?[row.raw]:[]))])
   const references=$derived(rawSources.filter(raw=>records.find(record=>record.Raw===versionPath(raw))?.Source!=='dvd' &&
@@ -53,10 +50,9 @@
   const pending=$derived(organizers.filter(row=>nextFileAction(row)==='review').length)
   const compressedAvailable=$derived(inventories.some(i=>i.tree==='compressed' && i.plan && !i.plan.LocalError))
   const canFilter=$derived(inventories.some(i=>i.plan && !i.plan.RemoteError && !i.plan.LocalError))
-  const cleanupOptions=$derived(inventories.filter(i=>i.plan && !i.plan.LocalError &&
-    (i.plan.Files.some(file=>!file.CachedPoster && !file.CachedBackdrop) ||
-      (i.tree==='raw'?localTitle?.RawFolder:localTitle?.CompressedFolder))))
-  const cleanup=$derived(cleanupOptions.find(i=>i.tree===(cleanupTree ?? activeTree)) ?? cleanupOptions[0])
+  const cleanup=$derived(currentDetail?.inventories.some(i=>i.localPresent) || files.some(row=>row.raw?.local || row.compressed?.local))
+  const remoteRaw=$derived(currentDetail?.inventories.find(i=>i.tree==='raw' && i.remotePresent)?.remoteFolder)
+  const remoteCompressed=$derived(currentDetail?.inventories.find(i=>i.tree==='compressed' && i.remotePresent)?.remoteFolder)
   const missingVersions=(row:TitleFile)=>[row.compressed,row.raw].filter((v):v is FileVersion=>!!v && missingVideo(v))
   const treeFiles=$derived(files.filter(row=>!!row[activeTree]))
   const visible=$derived(treeFiles.filter(row=>{
@@ -69,54 +65,33 @@
     .sort(filenameOrder.compare).map(dir=>({dir,rows:visible.filter(row=>library==='movie' || dirname(row.name)===dir)})))
 
   $effect(()=>{
-    const name=folder
-    const kind=library
-    transferCompletion
-    folderRevision
-    if(untrack(()=>/^(Upload queued:|Download queued:|\d+ uploads queued\.)/.test(notice))) notice=''
-    let stale=false
-    const find=(side:string)=>request<Entry[]>(`/library/titles?side=${side}&kind=${kind}`)
-      .then(titles=>findTitle(titles,name)).catch(()=>undefined)
-    Promise.all([find('local'),find('remote')]).then(([local,remote])=>{
-      if(stale) return
-      localTitle=local
-      remoteTitle=remote
-      ready=true
-    })
-    return ()=>{stale=true}
-  })
-
-  $effect(()=>{
-    if(!ready) return
-    const name=folder
-    const kind=library
-    const roots=descriptors(kind,name,localTitle,remoteTitle)
     completion
     refreshing
-    let stale=false
+    if(untrack(()=>/^(Upload queued:|Download queued:|\d+ uploads queued\.)/.test(notice))) notice=''
+    const query=new URLSearchParams({folder,kind:library,compareCopies:'true'})
+    const controller=new AbortController()
     let timer:number
     loading=true
+    inventoryError=''
     async function compare() {
-      const checked=await Promise.all(roots.map(async (inventory):Promise<Inventory>=>{
-        try {
-          const plan=await request<Preview>('/movies/transfer/preview','POST',{
-            folder:inventory.localFolder,remoteFolder:inventory.remoteFolder,library:kind,tree:inventory.tree,compareCopies:true
-          })
-          return {...inventory,plan}
-        } catch(e) { return {...inventory,error:(e as Error).message} }
-      }))
-      if(stale) return
-      inventories=checked
-      if(!tree) {
-        const populated=trees.filter(tree=>checked.some(item=>item.tree===tree &&
-          [...(item.plan?.Files ?? []),...(item.plan?.Existing ?? [])].some(file=>!file.CachedPoster && !file.CachedBackdrop)))
-        tree=populated.includes(initialTree)?initialTree:populated[0] ?? initialTree
+      try {
+        const checked=await request<TitleDetail>('/api/v1/library/title?'+query,'GET',undefined,controller.signal)
+        if(controller.signal.aborted) return
+        detail=checked
+        inventoryError=''
+        if(!tree) {
+          const populated=trees.filter(tree=>checked.files.some(file=>file.tree===tree))
+          tree=populated.includes(initialTree)?initialTree:populated[0] ?? initialTree
+        }
+        if(checked.inventories.some(i=>i.checkingCopies)) timer=window.setTimeout(compare,5000)
+      } catch(e) {
+        if(!controller.signal.aborted) inventoryError=(e as Error).message
+      } finally {
+        if(!controller.signal.aborted) loading=false
       }
-      loading=false
-      if(checked.some(i=>i.plan?.Renamed?.some(copy=>copy.Checking))) timer=window.setTimeout(compare,5000)
     }
     void compare()
-    return ()=>{stale=true;clearTimeout(timer)}
+    return ()=>{controller.abort();clearTimeout(timer)}
   })
 
   function fileJobs(row:TitleFile) {
@@ -149,7 +124,6 @@
   }
   function selectTree(next:Tree) {
     tree=next
-    cleanupTree=undefined
     editor=undefined
     closeInfo()
   }
@@ -170,7 +144,7 @@
     if(v.local.Bytes!==v.remote.Bytes) return 'Different size'
     return v.check?'Contents differ':'Not verified'
   }
-  const canUpload=(i:Inventory)=>!!i.plan && !i.plan.LocalError && !i.plan.RemoteError
+  const canUpload=(i:Inventory)=>!!i.plan?.Fingerprint && !inventoryError
   const canDownload=(v:FileVersion)=>!!v.remote && !v.check?.Verified && !v.inventory.plan?.LocalError &&
     !v.inventory.plan?.Files.some(file=>file.Name===v.remote?.Name && !file.CachedPoster && !file.CachedBackdrop) &&
     (video(v.remote.Name) || artwork(v.remote.Name))
@@ -249,9 +223,8 @@
     refreshing++
     onChange?.()
   }
-  function folderRemoved(wholeTitle:boolean) {
-    notice=wholeTitle?'Deleted the entire local title':`Deleted local ${cleanup?.tree} folder`
-    folderRevision++
+  function folderRemoved() {
+    notice='Deleted the entire local title'
     refreshing++
     onChange?.()
   }
@@ -291,9 +264,10 @@
   {#if notice}<p role="status">{notice}</p>{/if}
   {#if queuedTest}<p role="status">VMAF queued · #{queuedTest}</p>{/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {#if inventoryError}<p class="error" role="alert">{inventoryError}</p>{/if}
   {#each inventories as inventory (inventory.tree)}
-    {#if inventory.error || inventory.plan?.LocalError || inventory.plan?.RemoteError}
-      <p class="error">{versionName[inventory.tree]} · {inventory.error || inventory.plan?.LocalError || inventory.plan?.RemoteError}</p>
+    {#if inventory.plan?.LocalError || inventory.plan?.RemoteError}
+      <p class="error">{versionName[inventory.tree]} · {inventory.plan?.LocalError || inventory.plan?.RemoteError}</p>
     {/if}
   {/each}
   {#each groups as {dir,rows} (dir)}
@@ -330,8 +304,8 @@
           <div class="locations">
             {#each sides as side (side)}
               {const copies=$derived(versions.filter(v=>v[side]))}
-              {const unavailable=$derived(versions.some(v=>side==='local'?v.inventory.plan?.LocalError:v.inventory.plan?.RemoteError) ||
-                inventories.some(i=>i.error))}
+              {const unavailable=$derived(!!inventoryError ||
+                versions.some(v=>side==='local'?v.inventory.plan?.LocalError:v.inventory.plan?.RemoteError))}
               <button type="button" class="location" disabled={!copies.length} aria-haspopup="dialog"
                 aria-label={`${site[side]} · ${fileLabel(row)}${copies.length?'':unavailable?' · Unavailable':' · No copy'}`}
                 onclick={()=>inspect(row,side,preferred[side]?preferred:copies[0])}>
@@ -470,16 +444,9 @@
   {#if cleanup}
     <details class="cleanup-panel">
       <summary>Local folder cleanup <ChevronDown size={16}/></summary>
-      {#if cleanupOptions.length>1}
-        <div class="segments" aria-label="Folder to check">
-          {#each cleanupOptions as option (option.tree)}
-            <button aria-pressed={cleanup.tree===option.tree} onclick={()=>cleanupTree=option.tree}>{versionName[option.tree]}</button>
-          {/each}
-        </div>
-      {/if}
-      {#key cleanup.tree+cleanup.localFolder+cleanup.remoteFolder}
-        <RemoveFolder kind={library} tree={cleanup.tree} folder={cleanup.localFolder} remoteFolder={cleanup.remoteFolder}
-          disabled={busy || loading || !!liveJobs.length || !!cleanup.plan?.RemoteError}
+      {#key JSON.stringify([library,folder,remoteRaw,remoteCompressed])}
+        <RemoveFolder kind={library} {folder} {remoteRaw} {remoteCompressed}
+          disabled={busy || loading || !!liveJobs.length}
           onRemoved={folderRemoved} onConflict={()=>refreshing++}/>
       {/key}
     </details>
@@ -543,7 +510,6 @@
   .upload-editor .line {margin-top:8px;justify-content:start}
   .cleanup-panel {border-top:1px solid var(--border);margin-top:16px;padding-top:6px}
   .cleanup-panel summary {justify-content:space-between;font-size:14px}
-  .cleanup-panel .segments {width:fit-content}
   @media(min-width:820px) {
     .transfer-row {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 18px;align-items:center}
     .upload-editor,.transfer-row:has(:global(.actions-row details[open])) .actions-row {grid-column:1/-1}
