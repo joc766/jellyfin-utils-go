@@ -10,6 +10,7 @@ use rune::{Pixels, TextEdit, Tx, Waker};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
+use crate::image_cache::ImageCache;
 use crate::player::Preview;
 use crate::posters::{Posters, load_image};
 
@@ -112,6 +113,7 @@ pub struct State {
     pub history: Load<JobPage>,
     pub preview: Option<Preview>,
     pub position: u8,
+    image_cache: ImageCache,
     client: Option<Client>,
     runtime: Option<Runtime>,
     send: Sender<Update>,
@@ -161,6 +163,7 @@ impl State {
             history: Load::default(),
             preview: None,
             position: 10,
+            image_cache: ImageCache::new(),
             client: None,
             runtime: None,
             send,
@@ -306,6 +309,7 @@ impl State {
                         .is_some_and(|id| title.imdb().as_deref() == Some(&id))
             })
             .cloned();
+        let cache = self.image_cache.clone();
         self.artwork_request = self.spawn_request(move |client| async move {
             let mut poster_urls = client.poster_urls(&art, side);
             let mut thumb_urls = client.thumb_urls(&art, side);
@@ -314,8 +318,8 @@ impl State {
                 thumb_urls.extend(client.thumb_urls(&alternate, other));
             }
             let (poster, thumb) = tokio::join!(
-                load_image(&client, poster_urls, (320, 480)),
-                load_image(&client, thumb_urls, (480, 270)),
+                load_image(&client, poster_urls, (320, 480), &cache),
+                load_image(&client, thumb_urls, (480, 270), &cache),
             );
             Update::Artwork(generation, poster, thumb)
         });
@@ -498,6 +502,7 @@ impl State {
                 client.clone(),
                 side,
                 titles,
+                self.image_cache.clone(),
                 move |generation, folder, pixels| {
                     if send
                         .send(Update::Poster(side, generation, folder, pixels))

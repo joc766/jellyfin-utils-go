@@ -13,7 +13,9 @@ MEDIA_MANAGER_URL=http://127.0.0.1:8081 cargo run --locked -p media-desktop
 
 The first command connects to the Mac mini; the second shows how to select an isolated server. The Library has **Raw** and **Compressed** tabs. **Local** and **Remote** poster shelves share one scrolling area and one search. **Local only** uses the server's copy comparison. Title cards load selected, cached and folder posters using the web app's order of preference.
 
-Open a title to see its project page, with poster, wide thumbnail, and paired **Local drive** and **Jellyfin** file cards. The project has its own Raw/Compressed selection and filename filter. Use the **ⓘ** on a copy to inspect its container, resolution, bitrate, duration and FFprobe streams. For compressed files, choose a sample position and press **Play 12s** from that copy's information panel.
+Open a title to see its project page, with poster, wide thumbnail, and paired **Local drive** and **Jellyfin** file cards. The project has its own Raw/Compressed selection and filename filter. Use the **ⓘ** on a copy to inspect its container, resolution, bitrate, duration and FFprobe streams. Multiple copies open in tabs in the information sidebar. For compressed files, choose a sample position and press **Play 12s** from that copy's information panel.
+
+Posters and thumbnails are cached on disk and shared between Library shelves and title pages, so reopening a title or refreshing a shelf does not download the same image again. Concurrent loads for the same URL also share one request. The default cache is `~/Library/Caches/jellyfin-utils/media-manager/images` on macOS; set `MEDIA_MANAGER_CACHE_DIR` to choose another directory. Folder artwork is refreshed after 5 minutes, cached posters after 1 hour, and saved TMDB artwork after 7 days. Delete the cache directory to force an immediate refresh.
 
 Queue separates running, waiting and paused jobs, follows live progress, and supports pause, resume, cancellation with confirmation, and moving waiting jobs up or down. Each action refreshes from the server; an out-of-date order is rejected instead of overriding another client's changes.
 

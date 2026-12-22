@@ -4,6 +4,8 @@ use media_client::{Client, Side, Title, Url};
 use rune::{ImageLimits, Pixels, raster_rgba_contain};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::image_cache::ImageCache;
+
 const CONCURRENT_DOWNLOADS: usize = 4;
 
 #[derive(Default)]
@@ -38,6 +40,7 @@ impl Posters {
         client: Client,
         side: Side,
         titles: &[Title],
+        cache: ImageCache,
         publish: impl Fn(u64, String, Option<Pixels>) + Send + 'static,
     ) {
         if self
@@ -67,8 +70,9 @@ impl Posters {
                         break;
                     };
                     let client = client.clone();
+                    let cache = cache.clone();
                     downloads.spawn(async move {
-                        (folder, load_image(&client, urls, (160, 240)).await)
+                        (folder, load_image(&client, urls, (160, 240), &cache).await)
                     });
                 }
                 match downloads.join_next().await {
@@ -81,14 +85,36 @@ impl Posters {
     }
 }
 
-pub async fn load_image(client: &Client, urls: Vec<Url>, size: (u32, u32)) -> Option<Pixels> {
+pub async fn load_image(
+    client: &Client,
+    urls: Vec<Url>,
+    size: (u32, u32),
+    cache: &ImageCache,
+) -> Option<Pixels> {
     for url in urls {
-        let Ok(bytes) = client.poster_bytes(url).await else {
+        if let Some(bytes) = cache.read(&url) {
+            if let Some(pixels) = decode(bytes, size).await {
+                return Some(pixels);
+            }
+            cache.remove(&url);
+        }
+        let flight = cache.flight(&url).await;
+        let _guard = flight.lock().await;
+        if let Some(bytes) = cache.read(&url) {
+            if let Some(pixels) = decode(bytes, size).await {
+                return Some(pixels);
+            }
+            cache.remove(&url);
+        }
+        let Ok(bytes) = client.poster_bytes(url.clone()).await else {
             continue;
         };
+        let cache = cache.clone();
+        let cache_url = url.clone();
         let pixels = tokio::task::spawn_blocking(move || {
             let (w, h, rgba) =
                 raster_rgba_contain(&bytes, size.0, size.1, ImageLimits::default()).ok()?;
+            cache.write(&cache_url, &bytes);
             Some(Pixels::from_rgba(w, h, rgba))
         })
         .await
@@ -101,14 +127,83 @@ pub async fn load_image(client: &Client, urls: Vec<Url>, size: (u32, u32)) -> Op
     None
 }
 
+async fn decode(bytes: Vec<u8>, size: (u32, u32)) -> Option<Pixels> {
+    tokio::task::spawn_blocking(move || {
+        let (w, h, rgba) =
+            raster_rgba_contain(&bytes, size.0, size.1, ImageLimits::default()).ok()?;
+        Some(Pixels::from_rgba(w, h, rgba))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use media_client::Kind;
 
     use super::*;
+
+    #[test]
+    fn concurrent_and_repeated_loads_share_one_download() {
+        let png = rune::encode_png_rgba8(1, 1, &[255, 0, 0, 255]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            count.fetch_add(1, Ordering::Relaxed);
+            let mut request = [0u8; 2048];
+            let mut seen = String::new();
+            while !seen.contains("\r\n\r\n") {
+                let n = stream.read(&mut request).unwrap();
+                if n == 0 {
+                    break;
+                }
+                seen.push_str(&String::from_utf8_lossy(&request[..n]));
+            }
+            std::thread::sleep(Duration::from_millis(80));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png.len()
+            )
+            .unwrap();
+            stream.write_all(&png).unwrap();
+        });
+        let client = Client::new(&format!("http://{addr}")).unwrap();
+        let url = Url::parse(&format!(
+            "http://{addr}/api/v1/library/artwork?side=local&path=poster.jpg"
+        ))
+        .unwrap();
+        let cache_dir =
+            std::env::temp_dir().join(format!("media-manager-poster-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let cache = ImageCache::at(cache_dir.clone());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (first, second) = runtime.block_on(async {
+            tokio::join!(
+                load_image(&client, vec![url.clone()], (32, 32), &cache),
+                load_image(&client, vec![url.clone()], (32, 32), &cache),
+            )
+        });
+        assert!(first.is_some() && second.is_some());
+        assert!(
+            runtime
+                .block_on(load_image(&client, vec![url], (32, 32), &cache))
+                .is_some()
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
 
     #[test]
     #[ignore = "read-only integration check; set MEDIA_MANAGER_URL"]
@@ -130,6 +225,7 @@ mod tests {
                 client.clone(),
                 side,
                 &titles,
+                ImageCache::disabled(),
                 move |generation, folder, pixels| {
                     let _ = send.send((generation, folder, pixels));
                 },

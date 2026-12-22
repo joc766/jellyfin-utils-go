@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod image_cache;
 mod library;
 mod player;
 mod posters;
