@@ -2,233 +2,420 @@ package main
 
 import (
 	"context"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/joc766/jellyfin-utils-go/ffmpeg"
+	"github.com/joc766/jellyfin-utils-go/jobs"
 )
 
-func writeSSE(w http.ResponseWriter, event string, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
+//go:embed panel
+var panel embed.FS
 
-	if event != "" {
-		if _, err := fmt.Fprintf(w, "event: %s\n", event); err != nil {
-			return err
-		}
-	}
-
-	_, err = fmt.Fprintf(w, "data: %s\n\n", data)
-	return err
+type server struct {
+	root    string
+	live    bool
+	queue   *jobs.Queue
+	catalog *catalog
 }
 
-func progressHandler(tracker *ffmpeg.ProgressTracker) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+func respond(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		log.Print(err)
+	}
+}
 
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-			return
-		}
-
-		// get the process ID specified
-		queryParams := r.URL.Query()
-		taskID, err := strconv.Atoi(queryParams.Get("taskID"))
-
+func (s server) routes() http.Handler {
+	mux := http.NewServeMux()
+	if s.catalog != nil {
+		s.movieRoutes(mux)
+	}
+	files, _ := fs.Sub(panel, "panel")
+	mux.Handle("GET /", http.FileServerFS(files))
+	mux.HandleFunc("GET /storage", s.storage)
+	mux.HandleFunc("GET /files", s.files)
+	mux.HandleFunc("POST /omdb/search", s.searchOMDB)
+	if s.preferences() != nil {
+		mux.HandleFunc("GET /settings", s.getSettings)
+		mux.HandleFunc("PUT /settings", s.putSettings)
+	}
+	mux.HandleFunc("GET /frame", s.frame)
+	mux.HandleFunc("GET /media/play", s.playCompressed)
+	play := s.playback()
+	mux.HandleFunc("GET /play", play)
+	mux.HandleFunc("GET /audio/preview", play)
+	mux.HandleFunc("DELETE /title", s.deleteTitle)
+	mux.HandleFunc("POST /organize", s.organize)
+	mux.HandleFunc("GET /disc/folders", s.discFolders)
+	mux.HandleFunc("POST /disc/eject", s.ejectDisc)
+	mux.HandleFunc("POST /disc/open-tray", s.openTray)
+	mux.HandleFunc("GET /config", func(w http.ResponseWriter, r *http.Request) {
+		host, _ := os.Hostname()
+		respond(w, map[string]any{"host": host, "root": s.root, "live": s.live, "canEjectDisc": s.canEjectDisc(),
+			"presets": ffmpeg.Presets, "tunes": ffmpeg.Tunes, "omdbConfigured": s.preferences().omdbKey() != ""})
+	})
+	mux.HandleFunc("GET /probe", func(w http.ResponseWriter, r *http.Request) {
+		input, err := s.input(r.URL.Query().Get("input"))
 		if err != nil {
-			http.Error(w, "missing taskID parameter", http.StatusBadRequest)
+			http.Error(w, err.Error(), 400)
 			return
 		}
-
-		updates := tracker.Subscribe(r.Context(), taskID)
-		if updates == nil {
-			http.Error(w, fmt.Sprintf("Task not found: %v", taskID), http.StatusBadRequest)
+		info, err := os.Stat(input)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
 			return
 		}
-
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-
-		for {
-			select {
-			case <-r.Context().Done():
-				return
-			case state, ok := <-updates:
-				if !ok {
-					return
-				}
-				err := writeSSE(w, "progress", state)
-				if err != nil {
-					http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
-					return
-				}
-				flusher.Flush()
+		m, err := ffmpeg.Probe(r.Context(), input)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		if err := checkTitleTarget(input, info); err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		respond(w, struct {
+			ffmpeg.Media
+			Revision string
+		}{m, revision(info)})
+	})
+	mux.HandleFunc("POST /queue", s.submit)
+	mux.HandleFunc("PUT /queue/order", func(w http.ResponseWriter, r *http.Request) {
+		var order struct{ Before, After []int }
+		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		d.DisallowUnknownFields()
+		if d.Decode(&order) != nil || d.Decode(new(any)) != io.EOF || order.Before == nil || order.After == nil {
+			http.Error(w, "expected before and after arrays of waiting job IDs", 400)
+			return
+		}
+		if err := s.queue.Reorder(order.Before, order.After); err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /preview", s.submit)
+	mux.HandleFunc("GET /tasks", func(w http.ResponseWriter, r *http.Request) {
+		states := s.queue.List()
+		if r.URL.Query().Has("details") {
+			respond(w, states)
+			return
+		}
+		ids := []int{}
+		for _, state := range states {
+			if !state.Finished {
+				ids = append(ids, state.ID)
 			}
 		}
-	}
-}
-
-func getTasksHandler(t *ffmpeg.ProgressTracker) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		taskIDs := t.GetTasks()
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Accept", "application/json")
-
-		data, err := json.Marshal(taskIDs)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
+		respond(w, ids)
+	})
+	mux.HandleFunc("DELETE /tasks/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.Atoi(r.PathValue("id"))
+		if !s.queue.Cancel(id) {
+			http.Error(w, "job cannot be cancelled right now", 409)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		w.WriteHeader(204)
+	})
+	mux.HandleFunc("POST /tasks/{id}/pause", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.Atoi(r.PathValue("id"))
+		if !s.queue.Pause(id) {
+			http.Error(w, "job cannot be paused right now", 409)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	mux.HandleFunc("POST /tasks/{id}/resume", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.Atoi(r.PathValue("id"))
+		if err := s.queue.Resume(id); err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		w.WriteHeader(204)
+	})
+	mux.HandleFunc("GET /progress", s.progress)
+	// Accept any hostname. Cross-origin browser writes require development mode.
+	protected := http.NewCrossOriginProtection().Handler(mux)
+	dev := os.Getenv("PANEL_DEV") == "1"
+	if dev {
+		log.Print("WARNING: PANEL_DEV allows any website to read media, control jobs and delete files")
 	}
-}
-
-func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+		if dev {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			if r.Method == http.MethodOptions {
+				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, Last-Event-ID")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			mux.ServeHTTP(w, r)
 			return
 		}
-
-		log.Printf("%v %v", r.Method, r.URL.Path)
-
-		next.ServeHTTP(w, r)
+		protected.ServeHTTP(w, r)
 	})
 }
 
-// TODO: add database state to send an initial value upon connect instead of waiting for next event.
-// TODO: log stderr
-func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	tracker := ffmpeg.NewProgressTracker()
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /progress", progressHandler(tracker))
-	mux.HandleFunc("GET /tasks", getTasksHandler(tracker))
-	mux.HandleFunc("POST /queue", func(w http.ResponseWriter, r *http.Request) {
-
-		path := "/Users/jack/Downloads/test-small-mkv.mkv"
-
-		spec, err := ffmpeg.SampleCmd(path)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
-			return
-		}
-		taskID, err := tracker.Add(spec)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("%v", err), http.StatusInternalServerError)
-			return
-		}
-
-		taskData := map[string]ffmpeg.TaskID{
-			"taskID": taskID,
-		}
-		data, err := json.Marshal(taskData)
-		if err != nil {
-			http.Error(w, "Unable to prepare response data", http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
-	})
-
-	if err := tracker.Run(); err != nil {
-		log.Printf("Unable to start tracker: %v", err)
+func (s server) submit(w http.ResponseWriter, r *http.Request) {
+	var req request
+	// A replacement batch includes each confirmed path and its revision.
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
 		return
 	}
-
-	requestCtx, cancelRequests := context.WithCancel(context.Background())
-	defer cancelRequests()
-	srv := &http.Server{
-		Addr:    ":8080",
-		Handler: withCORS(mux),
-		BaseContext: func(net.Listener) context.Context {
-			return requestCtx
-		},
+	if d.Decode(new(any)) != io.EOF {
+		http.Error(w, "expected one JSON object", 400)
+		return
 	}
+	preview := r.URL.Path == "/preview"
+	if req.Tool == "makemkv" && !preview && !req.Replay && !s.live {
+		http.Error(w, "live MakeMKV disabled; select replay or preview", 403)
+		return
+	}
+	p, err := s.plan(r.Context(), req, preview)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	if preview {
+		respond(w, p)
+		return
+	}
+	ids, err := s.queue.AddBatch(p.specs)
+	if err != nil {
+		http.Error(w, err.Error(), 503)
+		return
+	}
+	respond(w, map[string]any{"taskID": ids[0], "taskIDs": ids})
+}
 
-	// Buffer the result so the serving goroutine can exit during shutdown.
-	serveDone := make(chan error, 1)
-	go func() {
-		log.Println("Server is running on :8080...")
-		serveDone <- srv.ListenAndServe()
-	}()
-
-	select {
-	case <-ctx.Done():
-		log.Println("Shutdown signal received, starting graceful termination...")
-	case err := <-serveDone:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("HTTP server failed: %v", err)
+func (s server) progress(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.Atoi(r.URL.Query().Get("taskID"))
+	updates := s.queue.Subscribe(r.Context(), id)
+	if updates == nil {
+		http.Error(w, "unknown task", 404)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	rc := http.NewResponseController(w)
+	for state := range updates {
+		data, err := json.Marshal(state)
+		if err != nil {
+			return
 		}
-		serveDone = nil // The serving goroutine has already finished.
-	}
-	stop() // Restore default signal handling so a second signal can force exit.
-
-	// Use a fresh context: the signal context may already be cancelled.
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancelShutdown()
-
-	// Release SSE handlers and notify other handlers that the app is stopping.
-	cancelRequests()
-	httpDone := make(chan error, 1)
-	go func() {
-		httpDone <- srv.Shutdown(shutdownCtx)
-	}()
-	trackerDone := make(chan struct{})
-	go func() {
-		tracker.Shutdown()
-		close(trackerDone)
-	}()
-
-	// HTTP draining and tracker cleanup must overlap: SSE requests may be
-	// waiting for tracker updates, and tracker cleanup must not block HTTP's
-	// shutdown deadline. Nil channels disable completed cases.
-	graceful := true
-	for httpDone != nil || trackerDone != nil || serveDone != nil {
-		select {
-		case err := <-httpDone:
-			httpDone = nil
-			if err != nil {
-				graceful = false
-				log.Printf("HTTP shutdown failed: %v", err)
-				if err := srv.Close(); err != nil {
-					log.Printf("Unable to close HTTP connections: %v", err)
-				}
-			}
-		case <-trackerDone:
-			trackerDone = nil
-		case err := <-serveDone:
-			serveDone = nil
-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
-				log.Printf("HTTP server stopped with an error: %v", err)
-			}
-		case <-shutdownCtx.Done():
-			log.Printf("Shutdown deadline exceeded (HTTP pending: %t, tracker pending: %t); forcing exit", httpDone != nil, trackerDone != nil)
-			if err := srv.Close(); err != nil {
-				log.Printf("Unable to close HTTP connections: %v", err)
-			}
+		if _, err = fmt.Fprintf(w, "event: progress\ndata: %s\n\n", data); err != nil {
+			return
+		}
+		if rc.Flush() != nil {
 			return
 		}
 	}
+}
 
-	if graceful {
-		log.Println("HTTP server and tracker shut down cleanly.")
+func main() {
+	dir, err := stateDirectory()
+	if err != nil {
+		log.Fatal(err)
 	}
+	preferences, err := openSettings(dir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer preferences.db.Close()
+	root := os.Getenv("MEDIA_ROOT")
+	if root == "" {
+		root = os.Getenv("LOCAL_BASE")
+	}
+	if root == "" {
+		root = "."
+	}
+	savedRoot, err := preferences.value("LOCAL_BASE", "")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if savedRoot != "" {
+		root = savedRoot
+	}
+	root, err = filepath.Abs(root)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	} else if !os.IsNotExist(err) {
+		log.Fatal(err)
+	}
+	path := catalogPath(dir, root)
+	if info, err := os.Stat(root); err != nil {
+		// A previously configured removable volume may be disconnected at boot.
+		if _, dbErr := os.Stat(path); !os.IsNotExist(err) || (savedRoot == "" && dbErr != nil) {
+			log.Fatal("invalid MEDIA_ROOT")
+		}
+		log.Printf("Media root offline: %s", root)
+	} else if !info.IsDir() {
+		log.Fatal("invalid MEDIA_ROOT")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	srv := &http.Server{Addr: "0.0.0.0:8080", ReadHeaderTimeout: 5 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx }}
+	listener, err := net.Listen("tcp4", srv.Addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	catalog, err := openCatalog(path, preferences)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer catalog.close()
+	s := server{root: root, live: os.Getenv("ENABLE_MAKEMKV") == "1", catalog: catalog}
+	if os.Getenv("PANEL_BACKFILL_TAGS") == "1" {
+		go s.backfillTags(ctx)
+	}
+	s.queue, err = s.restoreQueue()
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv.Handler = s.routes()
+	log.Printf("Movie catalog: %s", path)
+	log.Printf("Panel listening on %s (all IPv4 interfaces, no login) • media root: %s • live MakeMKV: %t", srv.Addr, root, s.live)
+	go func() {
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Print(err)
+			stop()
+		}
+	}()
+	<-ctx.Done()
+	stop()
+	deadline, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { s.queue.Shutdown(); close(done) }()
+	if err := srv.Shutdown(deadline); err != nil {
+		log.Print(err)
+		_ = srv.Close()
+	}
+	select {
+	case <-done:
+	case <-deadline.Done():
+		log.Print("tracker shutdown timed out")
+	}
+}
+
+// Use server-relative paths only. Reject symlinks, including existing parents
+// of outputs that have not been created yet.
+func (s server) path(name string) (string, error) {
+	if err := s.checkRoot(); err != nil {
+		return "", err
+	}
+	if !filepath.IsLocal(name) || name == "." || name != filepath.Clean(name) || strings.ContainsAny(name, "\r\n\x00") {
+		return "", fmt.Errorf("use a clean path relative to the media root")
+	}
+	path := s.root
+	for _, part := range strings.Split(name, "/") {
+		path = filepath.Join(path, part)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("symlink not allowed: %s", part)
+		}
+	}
+	return path, nil
+}
+
+func videoFile(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".mkv", ".mp4", ".mov", ".m2ts", ".vob", ".ts", ".avi", ".mpeg", ".mpg":
+		return true
+	}
+	return false
+}
+
+func (s server) files(w http.ResponseWriter, r *http.Request) {
+	dir := s.root
+	if name := r.URL.Query().Get("dir"); name != "" {
+		var err error
+		dir, err = s.path(name)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	var result struct {
+		Folders, Files []string
+		Revisions      map[string]string       `json:",omitempty"`
+		Details        map[string]transferFile `json:",omitempty"`
+	}
+	all := r.URL.Query().Has("all")
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if e.IsDir() {
+			result.Folders = append(result.Folders, e.Name())
+		} else if e.Type().IsRegular() && (all || videoFile(e.Name())) {
+			result.Files = append(result.Files, e.Name())
+			if all {
+				if info, err := e.Info(); err == nil {
+					if result.Details == nil {
+						result.Details = map[string]transferFile{}
+					}
+					result.Details[e.Name()] = transferFile{Name: e.Name(), Bytes: info.Size(), Revision: revision(info), Modified: info.ModTime().UnixMilli()}
+				}
+			}
+			if numberedPath.MatchString(filepath.Join(r.URL.Query().Get("dir"), e.Name())) {
+				if info, err := e.Info(); err == nil {
+					if result.Revisions == nil {
+						result.Revisions = map[string]string{}
+					}
+					result.Revisions[e.Name()] = revision(info)
+				}
+			}
+		}
+	}
+	respond(w, result)
+}
+
+func (s server) input(name string) (string, error) {
+	path, err := s.path(name)
+	if err != nil {
+		return "", err
+	}
+	if !videoFile(path) {
+		return "", fmt.Errorf("expected a video file")
+	}
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("input file unavailable: %s", name)
+	}
+	return path, nil
 }
