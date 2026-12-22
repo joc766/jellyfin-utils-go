@@ -1,11 +1,11 @@
-use media_client::{FileCopy, Job, Kind, Side, Stream, Tag, Title, TitleFile, Tree};
+use media_client::{FileCopy, Job, Kind, Side, Stream, Tag, TitleFile, Tree};
 use rune::tok::{self, type_};
 use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
 
 use crate::icons;
-use crate::library::{image, job_text, search_field, tree_name, version_tabs};
+use crate::library::{image, search_field, tree_name, version_tabs};
 use crate::player::Preview;
-use crate::state::{Inspection, Project, State, job_folder};
+use crate::state::{Inspection, Project, State};
 use crate::view::{
     body, button, glyph, heading, icon_button, icon_text_button, interactive, job_action, job_ring,
     job_summary, load_status, muted, size, theme,
@@ -72,17 +72,6 @@ pub fn page(s: &State, project: &Project) -> El {
         .fill(theme().control_track)
         .child(overview)
         .child(artwork);
-    let active = title_jobs(s, project);
-    let mut scroll = col()
-        .key("project-scroll")
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(12.0)
-        .scroll(ScrollSpec::default())
-        .child(hero);
-    if !active.is_empty() {
-        scroll = scroll.child(active_jobs_panel(s, &active));
-    }
     col()
         .grow(1.0)
         .min_h(0.0)
@@ -106,72 +95,24 @@ pub fn page(s: &State, project: &Project) -> El {
                     State::refresh_detail,
                 )),
         )
-        .child(scroll.child(files(s, project)))
-}
-
-fn title_jobs<'a>(s: &'a State, project: &Project) -> Vec<&'a Job> {
-    s.jobs
-        .value
-        .iter()
-        .flat_map(|page| &page.jobs)
-        .filter(|job| !job.finished && job_in_title(job, &project.title))
-        .collect()
-}
-
-fn job_in_title(job: &Job, title: &Title) -> bool {
-    let Some(folder) = job_folder(job) else {
-        return false;
-    };
-    let imdb = media_client::imdb_id(folder);
-    title.folder == folder
-        || title.raw_folder == folder
-        || title.compressed_folder == folder
-        || imdb.is_some_and(|id| title.imdb().as_deref() == Some(id.as_str()))
-}
-
-fn active_jobs_panel(s: &State, jobs: &[&Job]) -> El {
-    col()
-        .w_full()
-        .padding(14.0)
-        .gap(8.0)
-        .radius(10.0)
-        .fill(theme().control_track)
-        .child(heading(format!("In progress · {}", jobs.len())))
-        .children(jobs.iter().map(|job| active_job_row(s, job)))
-}
-
-fn active_job_row(s: &State, job: &Job) -> El {
-    let file = job
-        .media
-        .as_ref()
-        .and_then(|media| media.output.as_deref().or(media.input.as_deref()))
-        .and_then(|path| path.rsplit('/').next())
-        .filter(|name| !name.is_empty());
-    let mut details = vec![job_summary(job)];
-    if let Some(file) = file {
-        details.push(file.to_owned());
-    }
-    row()
-        .gap(10.0)
-        .items_center()
-        .child(job_ring(s, job, 36.0))
         .child(
             col()
+                .key("project-scroll")
                 .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(body(format!("{} · #{}", job_action(job), job.id)))
-                .child(muted(details.join(" · "))),
+                .min_h(0.0)
+                .gap(12.0)
+                .scroll(ScrollSpec::default())
+                .child(hero)
+                .child(files(s, project)),
         )
 }
 
-fn file_jobs<'a>(s: &'a State, file: &TitleFile) -> Vec<&'a Job> {
-    let Some(detail) = s.detail.value.as_ref() else {
-        return Vec::new();
-    };
-    let Some(inventory) = detail.inventories.iter().find(|inv| inv.tree == file.tree) else {
-        return Vec::new();
-    };
+fn file_paths(s: &State, file: &TitleFile) -> Option<(String, String, String)> {
+    let detail = s.detail.value.as_ref()?;
+    let inventory = detail
+        .inventories
+        .iter()
+        .find(|inv| inv.tree == file.tree)?;
     let tree = match file.tree {
         Tree::Raw => "raw",
         Tree::Compressed => "compressed",
@@ -193,51 +134,65 @@ fn file_jobs<'a>(s: &'a State, file: &TitleFile) -> Vec<&'a Job> {
             }
         })
         .unwrap_or(file.name.as_str());
-    let remote_root = format!("{tree}/{kind}/{}", inventory.remote_folder);
-    let remote_path = format!("{remote_root}/{remote_name}");
-    s.jobs
-        .value
-        .iter()
-        .flat_map(|page| &page.jobs)
-        .filter(|job| {
-            !job.finished && job_matches_file(job, file, &local_root, &local_path, &remote_path)
-        })
-        .collect()
+    let remote_path = format!("{tree}/{kind}/{}/{remote_name}", inventory.remote_folder);
+    Some((local_root, local_path, remote_path))
 }
 
-fn job_matches_file(
+fn file_job<'a>(s: &'a State, file: &TitleFile, side: Side) -> Option<&'a Job> {
+    let (local_root, local_path, remote_path) = file_paths(s, file)?;
+    let mut fallback = None;
+    for job in s.jobs.value.iter().flat_map(|page| &page.jobs) {
+        if job.finished {
+            continue;
+        }
+        if job_location(job, file, &local_root, &local_path, &remote_path) == Some(side) {
+            if job.status != "queued" {
+                return Some(job);
+            }
+            if fallback.is_none() {
+                fallback = Some(job);
+            }
+        }
+    }
+    fallback
+}
+
+fn job_location(
     job: &Job,
     file: &TitleFile,
     local_root: &str,
     local_path: &str,
     remote_path: &str,
-) -> bool {
-    let Some(media) = &job.media else {
-        return false;
-    };
+) -> Option<Side> {
+    let media = job.media.as_ref()?;
     match media.kind.as_deref() {
+        Some("transfer") => {
+            let remote_tail = format!("/{remote_path}");
+            let local_browse = media.browse_path.as_deref().is_some_and(|path| {
+                path == local_root || path.starts_with(&format!("{local_root}/"))
+            });
+            let matches = media
+                .output
+                .as_deref()
+                .is_some_and(|output| output.ends_with(&remote_tail))
+                || (media.input.as_deref() == Some(file.name.as_str()) && local_browse);
+            matches.then_some(Side::Local)
+        }
         Some("download") => {
-            media.output.as_deref() == Some(local_path)
+            let remote_tail = format!("/{remote_path}");
+            let matches = media.output.as_deref() == Some(local_path)
                 || media
                     .input
                     .as_deref()
-                    .is_some_and(|input| input.ends_with(&format!("/{remote_path}")))
+                    .is_some_and(|input| input.ends_with(&remote_tail));
+            matches.then_some(Side::Remote)
         }
-        Some("transfer") => {
-            media
-                .output
-                .as_deref()
-                .is_some_and(|output| output.ends_with(&format!("/{remote_path}")))
-                || (media.input.as_deref() == Some(file.name.as_str())
-                    && media.browse_path.as_deref().is_some_and(|path| {
-                        path == local_root || path.starts_with(&format!("{local_root}/"))
-                    }))
-        }
-        _ => {
-            media.input.as_deref() == Some(local_path)
-                || media.output.as_deref() == Some(local_path)
-                || media.output.as_deref() == Some(remote_path)
-        }
+        Some("vmaf") => (file.tree == Tree::Compressed
+            && (media.output.as_deref() == Some(local_path)
+                || media.output.as_deref() == Some(remote_path)))
+        .then_some(Side::Local),
+        _ => (file.tree == Tree::Raw && media.input.as_deref() == Some(local_path))
+            .then_some(Side::Local),
     }
 }
 
@@ -378,20 +333,6 @@ fn file_row(s: &State, file: &TitleFile, local_error: bool, remote_error: bool) 
             row_header = row_header.child(muted("Checking copy…"));
         }
     }
-    let working = file_jobs(s, file);
-    if let Some(job) = working
-        .iter()
-        .find(|job| job.status != "queued")
-        .or_else(|| working.first())
-    {
-        row_header = row_header
-            .child(muted(format!(
-                "{} · {:.0}%",
-                job_action(job),
-                job.percent.clamp(0.0, 100.0)
-            )))
-            .child(job_ring(s, job, 28.0));
-    }
     let mut card = col()
         .key(file.id.clone())
         .w_full()
@@ -468,38 +409,20 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
         Side::Local => "info-local",
         Side::Remote => "info-remote",
     };
-    let job = s.jobs.value.iter().flat_map(|page| &page.jobs).find(|job| {
-        !job.finished
-            && job
-                .media
-                .as_ref()
-                .is_some_and(|media| match (side, media.kind.as_deref()) {
-                    (Side::Remote, Some("transfer")) => {
-                        media.output.as_deref().is_some_and(|path| {
-                            path.strip_suffix(&copy.path)
-                                .is_some_and(|base| base.ends_with('/'))
-                        })
-                    }
-                    (Side::Local, Some("transfer")) => {
-                        media.input.as_deref() == Some(copy.path.as_str())
-                    }
-                    (Side::Local, _) => {
-                        media.output.as_deref() == Some(copy.path.as_str())
-                            || media.input.as_deref() == Some(copy.path.as_str())
-                    }
-                    (Side::Remote, _) => false,
-                })
-    });
+    let job = file_job(s, file, side);
+    let mut header = row()
+        .items_center()
+        .gap(7.0)
+        .child(glyph(side_icon, 15.0, theme().text_secondary))
+        .child(body(side.to_string()).grow(1.0));
+    if let Some(job) = job {
+        header = header.child(job_ring(s, job, 26.0));
+    }
     panel
         .child(
-            row()
-                .items_center()
-                .gap(7.0)
-                .child(glyph(side_icon, 15.0, theme().text_secondary))
-                .child(body(side.to_string()).grow(1.0))
-                .child(icon_button(info_key, access, &icons::INFO, move |s| {
-                    s.inspect(title.clone(), side, copy_target.clone())
-                })),
+            header.child(icon_button(info_key, access, &icons::INFO, move |s| {
+                s.inspect(title.clone(), side, copy_target.clone())
+            })),
         )
         .child(muted(if copy.name.is_empty() {
             &file.name
@@ -507,7 +430,11 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
             &copy.name
         }))
         .child(muted(descriptors.join(" · ")))
-        .children(job.map(|job| muted(job_text(job))))
+        .children(job.map(|job| {
+            text(format!("{} · {}", job_action(job), job_summary(job)))
+                .color(theme().text_secondary)
+                .wrap()
+        }))
         .children(copy.vmaf.iter().map(|score| {
             muted(format!(
                 "VMAF {:.2} · {}",
@@ -946,63 +873,72 @@ mod tests {
     }
 
     #[test]
-    fn matches_transfer_vmaf_and_encode_jobs_to_title_files() {
+    fn places_progress_on_the_side_being_written() {
         let folder = "Film (2020) [imdbid-tt1234567]";
-        let raw = format!("raw/movie/{folder}/Film.mkv");
-        let compressed = format!("compressed/movie/{folder}/Film.mp4");
-        let local_root = format!("compressed/movie/{folder}");
+        let raw_root = format!("raw/movie/{folder}");
+        let raw = format!("{raw_root}/Film.mkv");
+        let compressed_root = format!("compressed/movie/{folder}");
+        let compressed = format!("{compressed_root}/Film.mp4");
         let remote = format!("host:/jellyfin/{compressed}");
         let compressed_file = file("Film.mp4", Tree::Compressed);
         let raw_file = file("Film.mkv", Tree::Raw);
 
-        assert!(job_matches_file(
-            &job(None, &raw, &compressed, None),
-            &compressed_file,
-            &local_root,
-            &compressed,
-            &compressed
-        ));
-        assert!(job_matches_file(
-            &job(Some("vmaf"), "", &compressed, None),
-            &compressed_file,
-            &local_root,
-            &compressed,
-            &compressed
-        ));
-        assert!(job_matches_file(
-            &job(Some("transfer"), "Film.mp4", &remote, Some(&local_root)),
-            &compressed_file,
-            &local_root,
-            &compressed,
-            &compressed
-        ));
-        assert!(job_matches_file(
-            &job(Some("download"), "", &compressed, None),
-            &compressed_file,
-            &local_root,
-            &compressed,
-            &compressed
-        ));
-        assert!(job_matches_file(
-            &job(Some("download"), &remote, "", None),
-            &compressed_file,
-            &local_root,
-            &compressed,
-            &compressed
-        ));
-        assert!(job_matches_file(
-            &job(None, &raw, &compressed, None),
-            &raw_file,
-            &format!("raw/movie/{folder}"),
-            &raw,
-            &raw
-        ));
-        assert!(!job_matches_file(
-            &job(Some("vmaf"), "", &compressed, None),
-            &raw_file,
-            &format!("raw/movie/{folder}"),
-            &raw,
-            &raw
-        ));
+        let encode = job(None, &raw, &compressed, None);
+        assert_eq!(
+            job_location(&encode, &raw_file, &raw_root, &raw, &raw),
+            Some(Side::Local)
+        );
+        assert_eq!(
+            job_location(
+                &encode,
+                &compressed_file,
+                &compressed_root,
+                &compressed,
+                &compressed
+            ),
+            None
+        );
+
+        let vmaf = job(Some("vmaf"), "", &compressed, None);
+        assert_eq!(
+            job_location(
+                &vmaf,
+                &compressed_file,
+                &compressed_root,
+                &compressed,
+                &compressed
+            ),
+            Some(Side::Local)
+        );
+        assert_eq!(job_location(&vmaf, &raw_file, &raw_root, &raw, &raw), None);
+
+        let upload = job(
+            Some("transfer"),
+            "Film.mp4",
+            &remote,
+            Some(&compressed_root),
+        );
+        assert_eq!(
+            job_location(
+                &upload,
+                &compressed_file,
+                &compressed_root,
+                &compressed,
+                &compressed
+            ),
+            Some(Side::Local)
+        );
+
+        let download = job(Some("download"), &remote, "", None);
+        assert_eq!(
+            job_location(
+                &download,
+                &compressed_file,
+                &compressed_root,
+                &compressed,
+                &compressed
+            ),
+            Some(Side::Remote)
+        );
     }
 }

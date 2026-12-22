@@ -49,6 +49,20 @@ fn main() {
                     info.details.value = Some(details);
                 }
             }),
+            ("project-progress", |state| {
+                state.fixture_project();
+                if let Some(job) = state
+                    .jobs
+                    .value
+                    .as_mut()
+                    .and_then(|page| page.jobs.first_mut())
+                {
+                    job.label = "VMAF · sample".into();
+                    if let Some(media) = job.media.as_mut() {
+                        media.kind = Some("vmaf".into());
+                    }
+                }
+            }),
             ("queue", |state| state.fixture(true)),
         ],
         ..AppSpec::new("Media Manager", (1280.0, 800.0), State::new, view::app)

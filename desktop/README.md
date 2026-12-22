@@ -19,7 +19,7 @@ Posters and thumbnails are cached both decoded in memory and on disk, shared bet
 
 Queue separates running, waiting and paused jobs, follows live progress, and supports pause, resume, cancellation with confirmation, and moving waiting jobs up or down. Job cards show the title's poster and a clickable title that opens its project page, with remaining time in hours, minutes and seconds and the active encoder rate or rsync MB/s. Pause, resume, cancel and reorder controls are icon buttons with accessible labels. Each action refreshes from the server; an out-of-date order is rejected instead of overriding another client's changes.
 
-Title pages show active queue work for that title, including uploads, downloads, VMAF tests and compression, with circular progress indicators. Pausable jobs have a pause/resume button in the ring; non-pausable jobs show their job-type icon. Matching file rows also show their own progress ring.
+Title pages show active queue work directly on the affected copy card: uploads and compression progress on the local card, downloads on the Jellyfin card, and VMAF tests on the local compressed card. Progress uses a circular indicator; pausable jobs have a pause/resume button in the ring, and non-pausable jobs show their job-type icon.
 
 Use **Open web app** to start transfers, encodes and disc workflows, edit artwork, tags and settings, or run cleanup. Desktop still defers storage totals, VMAF submissions, Raw video and audio previews, multi-file comparison, notifications, and packaging.
 
