@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use media_client::{FileCopy, Job, Kind, Side, Title, TitleFile, Tree};
+use media_client::{FileCopy, Job, JobAction, Kind, Side, Title, TitleFile, Tree};
 use rune::tok::{self, Theme, type_};
 use rune::{Cx, El, GrowthSpec, ScrollSpec, SurfaceFit, col, el, row, text, text_input};
 
@@ -112,77 +112,141 @@ pub fn app(s: &State, _: &mut Cx<State>) -> El {
 }
 
 fn library(s: &State) -> El {
-    row()
+    let locations = row()
+        .w_full()
+        .gap(8.0)
+        .role("tablist")
+        .label("Library location")
+        .child(location_tab(
+            "local",
+            "Local drive",
+            "SanDisk on the Mac mini",
+            s.side == Side::Local,
+            |s| s.browse(s.kind, Side::Local),
+        ))
+        .child(location_tab(
+            "remote",
+            "Jellyfin",
+            "Remote library",
+            s.side == Side::Remote,
+            |s| s.browse(s.kind, Side::Remote),
+        ));
+    let mut filters = row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(button("raw", "Raw", s.tree == Tree::Raw, |s| {
+            s.browse_tree(Tree::Raw)
+        }))
+        .child(button(
+            "compressed",
+            "Compressed",
+            s.tree == Tree::Compressed,
+            |s| s.browse_tree(Tree::Compressed),
+        ))
+        .child(el().grow(1.0))
+        .child(button("movies", "Movies", s.kind == Kind::Movie, |s| {
+            s.browse(Kind::Movie, s.side)
+        }))
+        .child(button("tv", "TV Shows", s.kind == Kind::Tv, |s| {
+            s.browse(Kind::Tv, s.side)
+        }))
+        .child(button(
+            "refresh-library",
+            "Refresh",
+            false,
+            State::reload_library,
+        ));
+    if s.side == Side::Local {
+        filters = filters.child(button(
+            "local-only",
+            "Local only",
+            s.local_only,
+            State::toggle_local_only,
+        ));
+    }
+    col()
         .grow(1.0)
         .min_h(0.0)
-        .min_w(0.0)
-        .gap(16.0)
-        .child(title_list(s))
-        .child(inspector(s))
+        .gap(10.0)
+        .child(locations)
+        .child(filters)
+        .child(
+            row()
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .gap(16.0)
+                .child(title_list(s))
+                .child(inspector(s)),
+        )
+}
+
+fn location_tab(
+    key: &'static str,
+    title: &'static str,
+    description: &'static str,
+    selected: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    col()
+        .key(key)
+        .role("tab")
+        .label(title)
+        .a11y_selected(selected)
+        .focusable(true)
+        .on_press(action)
+        .grow(1.0)
+        .h(60.0)
+        .radius(8.0)
+        .padding(9.0)
+        .gap(2.0)
+        .fill(if selected {
+            tok::accent(0, true).alpha(0.35)
+        } else {
+            theme().control_track
+        })
+        .child(body(title))
+        .child(muted(description))
+}
+
+fn tree_name(tree: Tree) -> &'static str {
+    match tree {
+        Tree::Raw => "Raw",
+        Tree::Compressed => "Compressed",
+    }
 }
 
 fn title_list(s: &State) -> El {
     let query = s.query.text.trim().to_lowercase();
+    let local_only = s.side == Side::Local && s.local_only;
     let titles = Arc::new(
         s.titles
             .value
             .iter()
             .flatten()
             .filter(|title| {
-                let tree_matches = match s.tree {
-                    Some(Tree::Raw) => title.raw,
-                    Some(Tree::Compressed) => title.compressed,
-                    None => true,
-                };
-                tree_matches && title.folder.to_lowercase().contains(&query)
+                !(s.side == Side::Local && title.artwork_only)
+                    && title.has_tree(s.tree)
+                    && (!local_only
+                        || s.missing
+                            .value
+                            .as_ref()
+                            .and_then(|counts| counts.get(&title.folder))
+                            .is_some_and(|counts| counts.count(s.tree) != 0))
+                    && [&title.folder, &title.raw_folder, &title.compressed_folder]
+                        .iter()
+                        .any(|folder| folder.to_lowercase().contains(&query))
             })
             .cloned()
             .collect::<Vec<_>>(),
     );
     let keys = titles.clone();
-    let filters = row()
-        .gap(6.0)
-        .child(button("all", "All", s.tree.is_none(), |s| s.tree = None))
-        .child(button("raw", "Raw", s.tree == Some(Tree::Raw), |s| {
-            s.tree = Some(Tree::Raw)
-        }))
-        .child(button(
-            "compressed",
-            "Compressed",
-            s.tree == Some(Tree::Compressed),
-            |s| s.tree = Some(Tree::Compressed),
-        ));
     let mut sidebar = col()
         .w(350.0)
         .min_h(0.0)
         .gap(8.0)
-        .child(
-            row()
-                .gap(6.0)
-                .child(button("movies", "Movies", s.kind == Kind::Movie, |s| {
-                    s.browse(Kind::Movie, s.side)
-                }))
-                .child(button("tv", "TV Shows", s.kind == Kind::Tv, |s| {
-                    s.browse(Kind::Tv, s.side)
-                })),
-        )
-        .child(
-            row()
-                .gap(6.0)
-                .child(button("local", "Local drive", s.side == Side::Local, |s| {
-                    s.browse(s.kind, Side::Local)
-                }))
-                .child(button("remote", "Jellyfin", s.side == Side::Remote, |s| {
-                    s.browse(s.kind, Side::Remote)
-                }))
-                .child(button(
-                    "refresh-library",
-                    "Refresh",
-                    false,
-                    State::refresh_library,
-                )),
-        )
-        .child(filters)
+        .child(heading(format!("{} · {}", s.side, tree_name(s.tree))))
         .child(
             text_input(&s.query, type_::BODY)
                 .key("search")
@@ -198,7 +262,10 @@ fn title_list(s: &State) -> El {
     if let Some(status) = load_status(&s.titles, "titles") {
         sidebar = sidebar.child(status);
     }
-    if s.titles.value.is_some() {
+    if local_only && let Some(status) = load_status(&s.missing, "Jellyfin comparison") {
+        sidebar = sidebar.child(status);
+    }
+    if s.titles.value.is_some() && (!local_only || s.missing.value.is_some()) {
         sidebar = sidebar.child(muted(format!("{} titles", titles.len())));
     }
     sidebar.child(
@@ -209,7 +276,7 @@ fn title_list(s: &State) -> El {
             .scroll(ScrollSpec::default())
             .child(col().w_full().growth(GrowthSpec::default()).virtual_rows(
                 titles.len(),
-                44.0,
+                88.0,
                 move |_: &State, i| keys[i].folder.clone().into(),
                 move |s: &State, i| title_row(s, &titles[i]),
             )),
@@ -218,35 +285,58 @@ fn title_list(s: &State) -> El {
 
 fn title_row(s: &State, title: &Title) -> El {
     let folder = title.folder.clone();
-    let label = title
-        .folder
-        .split(" [imdbid-")
-        .next()
-        .unwrap_or(&title.folder);
+    let label = title.name();
     let selected = s.folder.as_ref() == Some(&title.folder);
-    let versions = match (title.raw, title.compressed) {
-        (true, true) => "Raw + Compressed",
-        (true, false) => "Raw",
-        (false, true) => "Compressed",
-        (false, false) => "Empty",
+    let versions = tree_name(s.tree);
+    let subtitle = if s.local_only && s.side == Side::Local {
+        let missing = s
+            .missing
+            .value
+            .as_ref()
+            .and_then(|counts| counts.get(&title.folder))
+            .map_or(0, |counts| counts.count(s.tree));
+        format!("{missing} {versions} missing from Jellyfin")
+    } else {
+        versions.into()
     };
-    col()
+    let poster = el()
+        .size(47.0, 70.0)
+        .radius(5.0)
+        .fill(theme().bg)
+        .a11y_hidden();
+    let poster = if let Some(image) = s.posters.get(&title.folder) {
+        poster.pixels_fit(image, SurfaceFit::Fit)
+    } else {
+        poster
+            .center()
+            .child(muted(if s.kind == Kind::Movie { "Film" } else { "TV" }))
+    };
+    row()
         .w_full()
-        .h(42.0)
+        .h(82.0)
         .px(9.0)
-        .justify_center()
+        .gap(10.0)
+        .items_center()
         .radius(6.0)
         .role("button")
         .label(format!("{label}, {versions}"))
+        .a11y_selected(selected)
         .focusable(true)
         .fill(if selected {
             tok::accent(0, true).alpha(0.30)
         } else {
-            theme().bg
+            theme().control_track
         })
         .on_press(move |s: &mut State| s.select_title(Some(folder.clone())))
-        .child(body(label))
-        .child(muted(versions))
+        .child(poster)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(body(label))
+                .child(muted(subtitle)),
+        )
 }
 
 fn inspector(s: &State) -> El {
@@ -284,7 +374,18 @@ fn inspector(s: &State) -> El {
             .child(heading("Title details"))
             .child(muted("Select a title to inspect its files."));
     };
-    pane = pane.child(heading(title));
+    let label = s
+        .titles
+        .value
+        .iter()
+        .flatten()
+        .find(|entry| &entry.folder == title)
+        .map_or(title.as_str(), Title::name);
+    pane = pane.child(heading(label)).child(muted(format!(
+        "{} files · browsing {}",
+        tree_name(s.tree),
+        s.side
+    )));
     if let Some(status) = load_status(&s.detail, "title details") {
         pane = pane.child(status);
     }
@@ -297,7 +398,7 @@ fn inspector(s: &State) -> El {
         .min_h(0.0)
         .gap(5.0)
         .scroll(ScrollSpec::default());
-    for inventory in &detail.inventories {
+    for inventory in detail.inventories.iter().filter(|i| i.tree == s.tree) {
         for (side, error) in [
             (Side::Local, &inventory.local_error),
             (Side::Remote, &inventory.remote_error),
@@ -307,36 +408,35 @@ fn inspector(s: &State) -> El {
             }
         }
     }
-    for tree in [Tree::Raw, Tree::Compressed] {
-        if s.tree.is_some_and(|selected| selected != tree) {
-            continue;
-        }
-        files = files.child(body(format!("{tree:?}")));
-        if !detail.files.iter().any(|file| file.tree == tree) {
-            files = files.child(muted("No files in the available inventory"));
-        }
-        for file in detail.files.iter().filter(|file| file.tree == tree) {
-            files = files.child(file_row(file));
-        }
+    let mut rows = detail
+        .files
+        .iter()
+        .filter(|file| file.tree == s.tree)
+        .peekable();
+    if rows.peek().is_none() {
+        files = files.child(muted("No files in the available inventory"));
     }
-    pane.child(
-        row()
-            .gap(5.0)
-            .items_center()
-            .child(muted("Sample start:"))
-            .children([0, 10, 25, 50, 75, 90].into_iter().map(|position| {
-                button(
-                    format!("sample-{position}"),
-                    format!("{position}%"),
-                    s.position == position,
-                    move |s| s.position = position,
-                )
-            })),
-    )
-    .child(files)
+    files = files.children(rows.map(|file| file_row(file, s.side)));
+    if s.tree == Tree::Compressed {
+        pane = pane.child(
+            row()
+                .gap(5.0)
+                .items_center()
+                .child(muted("Sample start:"))
+                .children([0, 10, 25, 50, 75, 90].into_iter().map(|position| {
+                    button(
+                        format!("sample-{position}"),
+                        format!("{position}%"),
+                        s.position == position,
+                        move |s| s.position = position,
+                    )
+                })),
+        );
+    }
+    pane.child(files)
 }
 
-fn file_row(file: &TitleFile) -> El {
+fn file_row(file: &TitleFile, active: Side) -> El {
     let mut card = col()
         .key(file.id.clone())
         .padding(8.0)
@@ -354,7 +454,11 @@ fn file_row(file: &TitleFile) -> El {
             |path| format!("Raw source ({}) · {path}", source.kind),
         )));
     }
-    for (side, copy) in [(Side::Local, &file.local), (Side::Remote, &file.remote)] {
+    let mut copies = [(Side::Local, &file.local), (Side::Remote, &file.remote)];
+    if active == Side::Remote {
+        copies.reverse();
+    }
+    for (side, copy) in copies {
         if let Some(copy) = copy {
             let mut location = row()
                 .items_center()
@@ -406,6 +510,14 @@ fn queue(s: &State) -> El {
     if let Some(status) = load_status(load, "jobs") {
         pane = pane.child(status);
     }
+    if !s.history_open {
+        if let Some(error) = &s.queue_error {
+            pane = pane.child(body(error));
+        }
+        if s.queue_busy {
+            pane = pane.child(muted("Updating queue…"));
+        }
+    }
     let mut list = col()
         .key("job-list")
         .grow(1.0)
@@ -413,29 +525,117 @@ fn queue(s: &State) -> El {
         .gap(5.0)
         .scroll(ScrollSpec::default());
     if let Some(page) = &load.value {
-        let mut jobs = page
-            .jobs
-            .iter()
-            .filter(|job| s.history_open || !job.finished)
-            .peekable();
-        if jobs.peek().is_none() {
-            list = list.child(muted(if s.history_open {
-                "No job history"
-            } else {
-                "No active or waiting jobs"
-            }));
-        }
-        list = list.children(jobs.map(job_row));
-        if s.history_open
-            && let Some(before) = page.next_before_id
-        {
-            pane = pane.child(button("older", "Older jobs", false, move |s| {
-                s.load_history(Some(before))
-            }));
+        if s.history_open {
+            if page.jobs.is_empty() {
+                list = list.child(muted("No job history"));
+            }
+            list = list.children(page.jobs.iter().map(job_row));
+            if let Some(before) = page.next_before_id {
+                pane = pane.child(button("older", "Older jobs", false, move |s| {
+                    s.load_history(Some(before))
+                }));
+            }
+        } else {
+            let waiting: Arc<[u64]> = page
+                .jobs
+                .iter()
+                .filter(|job| job.status == "queued")
+                .map(|job| job.id)
+                .collect();
+            let enabled = !s.queue_busy && s.jobs.error.is_none();
+            for (heading, statuses) in [
+                ("Running", &["running"][..]),
+                ("Waiting", &["queued"][..]),
+                (
+                    "Paused and stopping",
+                    &["paused", "pausing", "cancelling"][..],
+                ),
+            ] {
+                let mut group = page
+                    .jobs
+                    .iter()
+                    .filter(|job| !job.finished && statuses.contains(&job.status.as_str()))
+                    .peekable();
+                if group.peek().is_some() {
+                    list = list.child(body(heading)).children(group.map(|job| {
+                        queue_row(job, &waiting, enabled, s.confirm_cancel == Some(job.id))
+                    }));
+                }
+            }
+            if page.jobs.iter().all(|job| job.finished) {
+                list = list.child(muted("No active or waiting jobs"));
+            }
         }
     }
     pane.child(list)
-        .child(muted("Read-only monitor · use the web app to manage jobs"))
+}
+
+fn queue_row(job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirming: bool) -> El {
+    let mut card = job_row(job);
+    if !enabled || job.cleaning_up || matches!(job.status.as_str(), "pausing" | "cancelling") {
+        return card;
+    }
+    let id = job.id;
+    let interruptible = job.transfer_phase.as_deref() != Some("publishing");
+    if confirming && interruptible {
+        let impact = if job.can_pause {
+            "The partial transfer will be discarded."
+        } else {
+            "The job will stop. A running rip can discard its partial file."
+        };
+        return card
+            .child(body(format!("Cancel job #{id}? {impact}")))
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(button("keep-job", "Keep job", false, |s| {
+                        s.confirm_cancel = None
+                    }))
+                    .child(button(
+                        "confirm-cancel",
+                        "Confirm cancellation",
+                        false,
+                        move |s| s.queue_action(JobAction::Cancel(id)),
+                    )),
+            );
+    }
+    let mut controls = row().gap(6.0);
+    if let Some(i) = waiting.iter().position(|&queued| queued == id) {
+        for (other, key, label) in [
+            (i.checked_sub(1), "up", "Move up"),
+            (
+                Some(i + 1).filter(|&next| next < waiting.len()),
+                "down",
+                "Move down",
+            ),
+        ] {
+            if let Some(other) = other {
+                let waiting = waiting.clone();
+                controls = controls.child(button(key, label, false, move |s| {
+                    let before = waiting.to_vec();
+                    let mut after = before.clone();
+                    after.swap(i, other);
+                    s.queue_action(JobAction::Reorder { before, after });
+                }));
+            }
+        }
+    }
+    if job.status == "paused" {
+        controls = controls.child(button("resume", "Resume", false, move |s| {
+            s.queue_action(JobAction::Resume(id))
+        }));
+    } else if job.can_pause && interruptible {
+        controls = controls.child(button("pause", "Pause", false, move |s| {
+            s.queue_action(JobAction::Pause(id))
+        }));
+    }
+    if interruptible {
+        controls = controls.child(button("cancel", "Cancel…", false, move |s| {
+            s.confirm_cancel = Some(id)
+        }));
+    }
+    card = card.child(controls);
+    card
 }
 
 fn job_row(job: &Job) -> El {

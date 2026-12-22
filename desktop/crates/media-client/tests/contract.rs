@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use media_client::{Client, FileCopy, Kind, Side, Tree};
+use media_client::{Client, FileCopy, JobAction, Kind, Side, Tree};
 use reqwest::header::{CONTENT_RANGE, RANGE};
 
 #[test]
@@ -37,6 +37,7 @@ async fn live_library_queue_and_ranges() {
         client.history(None),
     );
     let _ = tv.unwrap();
+    let _ = client.local_only(Kind::Movie).await.unwrap();
     let history = history.unwrap();
     let jobs = jobs.unwrap();
     if let Some(job) = jobs.jobs.first().or_else(|| history.jobs.first()) {
@@ -106,4 +107,53 @@ async fn live_library_queue_and_ranges() {
         assert_eq!(range.bytes().await.unwrap().len(), 1);
         println!("Verified {side}: {}", title.folder);
     }
+}
+
+#[tokio::test]
+#[ignore = "mutates only a disposable server queue with seeded test jobs"]
+async fn isolated_queue_controls() {
+    let url = std::env::var("MEDIA_MANAGER_QUEUE_FIXTURE_URL").unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"));
+    let client = Client::new(&url).unwrap();
+    let page = client.jobs().await.unwrap();
+    assert_eq!(page.jobs.len(), 3);
+    assert_eq!(page.jobs[0].label, "Rune fixture: blocker");
+    let first = &page.jobs[1];
+    let second = &page.jobs[2];
+    assert_eq!(first.label, "Rune fixture: transfer");
+    assert_eq!(second.label, "Rune fixture: waiting");
+
+    let order = JobAction::Reorder {
+        before: vec![first.id, second.id],
+        after: vec![second.id, first.id],
+    };
+    client.job_action(&order).await.unwrap();
+    assert!(client.job_action(&order).await.unwrap_err().contains("409"));
+    assert_eq!(client.jobs().await.unwrap().jobs[1].id, second.id);
+
+    client
+        .job_action(&JobAction::Pause(first.id))
+        .await
+        .unwrap();
+    assert_eq!(client.jobs().await.unwrap().jobs[2].status, "paused");
+    client
+        .job_action(&JobAction::Resume(first.id))
+        .await
+        .unwrap();
+    assert_eq!(client.jobs().await.unwrap().jobs[2].status, "queued");
+    client
+        .job_action(&JobAction::Cancel(first.id))
+        .await
+        .unwrap();
+    let mut cancelled = false;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        client.watch_job(first.id, |job| {
+            cancelled = job.finished && job.status == "cancelled";
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(cancelled);
 }

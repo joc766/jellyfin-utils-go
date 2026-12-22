@@ -1,15 +1,17 @@
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use media_client::{
-    Client, DEFAULT_SERVER, Detail, FileCopy, Job, JobPage, Kind, Result, Side, Title, TitleFile,
-    Tree,
+    Client, DEFAULT_SERVER, Detail, FileCopy, Job, JobAction, JobPage, Kind, MissingCopies, Result,
+    Side, Title, TitleFile, Tree,
 };
-use rune::{TextEdit, Tx, Waker};
+use rune::{Pixels, TextEdit, Tx, Waker};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
 use crate::player::Preview;
+use crate::posters::Posters;
 
 pub struct Load<T> {
     pub value: Option<T>,
@@ -44,8 +46,11 @@ impl<T> Load<T> {
 
 enum Update {
     Titles(u64, Result<Vec<Title>>),
+    Missing(u64, Result<HashMap<String, MissingCopies>>),
     Detail(u64, Result<Detail>),
-    Jobs(Result<JobPage>),
+    Jobs(u64, Result<JobPage>),
+    JobChange(Result<()>, Result<JobPage>),
+    Poster(u64, String, Option<Pixels>),
     History(Result<JobPage>),
     Progress(Job),
     StreamClosed(u64),
@@ -59,12 +64,18 @@ pub struct State {
     pub history_open: bool,
     pub kind: Kind,
     pub side: Side,
-    pub tree: Option<Tree>,
+    pub tree: Tree,
     pub query: TextEdit,
     pub folder: Option<String>,
     pub titles: Load<Vec<Title>>,
+    pub local_only: bool,
+    pub missing: Load<HashMap<String, MissingCopies>>,
+    pub posters: Posters,
     pub detail: Load<Detail>,
     pub jobs: Load<JobPage>,
+    pub queue_busy: bool,
+    pub queue_error: Option<String>,
+    pub confirm_cancel: Option<u64>,
     pub history: Load<JobPage>,
     pub preview: Option<Preview>,
     pub position: u8,
@@ -74,9 +85,12 @@ pub struct State {
     receive: Receiver<Update>,
     waker: Option<Waker>,
     title_request: Option<JoinHandle<()>>,
+    missing_request: Option<JoinHandle<()>>,
     detail_request: Option<JoinHandle<()>>,
     title_generation: u64,
     detail_generation: u64,
+    job_generation: u64,
+    job_request: Option<JoinHandle<()>>,
     watched: Option<(u64, JoinHandle<()>)>,
     next_jobs: Instant,
     next_library: Instant,
@@ -94,12 +108,18 @@ impl State {
             history_open: false,
             kind: Kind::Movie,
             side: Side::Local,
-            tree: None,
+            tree: Tree::Compressed,
             query: TextEdit::new(""),
             folder: None,
             titles: Load::default(),
+            local_only: false,
+            missing: Load::default(),
+            posters: Posters::default(),
             detail: Load::default(),
             jobs: Load::default(),
+            queue_busy: false,
+            queue_error: None,
+            confirm_cancel: None,
             history: Load::default(),
             preview: None,
             position: 10,
@@ -109,9 +129,12 @@ impl State {
             receive,
             waker: None,
             title_request: None,
+            missing_request: None,
             detail_request: None,
             title_generation: 0,
             detail_generation: 0,
+            job_generation: 0,
+            job_request: None,
             watched: None,
             next_jobs: Instant::now(),
             next_library: Instant::now(),
@@ -168,6 +191,17 @@ impl State {
         if self.title_request.is_some() {
             self.titles.start();
         }
+        if let Some(request) = self.missing_request.take() {
+            request.abort();
+        }
+        if self.local_only && side == Side::Local {
+            self.missing_request = self.spawn_request(move |client| async move {
+                Update::Missing(generation, client.local_only(kind).await)
+            });
+            if self.missing_request.is_some() {
+                self.missing.start();
+            }
+        }
         self.refresh_detail();
     }
 
@@ -202,19 +236,97 @@ impl State {
         (self.kind, self.side) = (kind, side);
         self.select_title(None);
         self.titles = Load::default();
+        self.missing = Load::default();
+        self.posters.reset();
         self.refresh_library();
     }
 
+    pub fn toggle_local_only(&mut self) {
+        self.local_only = !self.local_only;
+        self.missing = Load::default();
+        self.select_title(None);
+        self.refresh_library();
+    }
+
+    pub fn browse_tree(&mut self, tree: Tree) {
+        if tree == self.tree {
+            return;
+        }
+        self.tree = tree;
+        self.preview = None;
+        if self.folder.as_ref().is_some_and(|folder| {
+            !self
+                .titles
+                .value
+                .iter()
+                .flatten()
+                .any(|title| &title.folder == folder && title.has_tree(tree))
+        }) {
+            self.select_title(None);
+        }
+    }
+
+    pub fn reload_library(&mut self) {
+        self.posters.reset();
+        self.refresh_library();
+    }
+
+    fn load_posters(&mut self) {
+        if let (Some(runtime), Some(client), Some(titles), Some(waker)) =
+            (&self.runtime, &self.client, &self.titles.value, &self.waker)
+        {
+            let send = self.send.clone();
+            let waker = waker.clone();
+            self.posters.load(
+                runtime,
+                client.clone(),
+                self.side,
+                titles,
+                move |generation, folder, pixels| {
+                    if send
+                        .send(Update::Poster(generation, folder, pixels))
+                        .is_ok()
+                    {
+                        waker();
+                    }
+                },
+            );
+        }
+    }
+
     pub fn refresh_jobs(&mut self) {
-        if self.jobs.pending {
+        if self.jobs.pending || self.queue_busy {
             return;
         }
         self.next_jobs = Instant::now() + Duration::from_secs(4);
+        let generation = self.job_generation;
+        self.job_request = self.spawn_request(move |client| async move {
+            Update::Jobs(generation, client.jobs().await)
+        });
+        if self.job_request.is_some() {
+            self.jobs.start();
+        }
+    }
+
+    pub fn queue_action(&mut self, action: JobAction) {
+        if self.queue_busy || self.jobs.error.is_some() {
+            return;
+        }
         if self
-            .spawn_request(|client| async move { Update::Jobs(client.jobs().await) })
+            .spawn_request(move |client| async move {
+                let result = client.job_action(&action).await;
+                Update::JobChange(result, client.jobs().await)
+            })
             .is_some()
         {
-            self.jobs.start();
+            self.queue_busy = true;
+            self.queue_error = None;
+            self.confirm_cancel = None;
+            self.job_generation += 1;
+            if let Some(task) = self.job_request.take() {
+                task.abort();
+            }
+            self.jobs.pending = false;
         }
     }
 
@@ -296,14 +408,31 @@ impl State {
             changed = true;
             match update {
                 Update::Titles(generation, result) if generation == self.title_generation => {
-                    self.titles.finish(result)
+                    let loaded = result.is_ok();
+                    self.titles.finish(result);
+                    if loaded {
+                        self.load_posters();
+                    }
                 }
                 Update::Detail(generation, result) if generation == self.detail_generation => {
                     self.detail.finish(result)
                 }
-                Update::Jobs(result) => {
+                Update::Missing(generation, result) if generation == self.title_generation => {
+                    self.missing.finish(result);
+                }
+                Update::Jobs(generation, result) if generation == self.job_generation => {
                     self.jobs.finish(result);
                     self.watch_active();
+                }
+                Update::JobChange(result, snapshot) => {
+                    self.queue_busy = false;
+                    self.queue_error = result.err();
+                    self.jobs.finish(snapshot);
+                    self.next_jobs = Instant::now() + Duration::from_secs(4);
+                    self.watch_active();
+                }
+                Update::Poster(generation, folder, pixels) => {
+                    self.posters.accept(generation, folder, pixels)
                 }
                 Update::History(result) => self.history.finish(result),
                 Update::Progress(job) => {
@@ -332,7 +461,7 @@ impl State {
             }
         }
         if self.runtime.is_some() {
-            if Instant::now() >= self.next_jobs && !self.jobs.pending {
+            if Instant::now() >= self.next_jobs && !self.jobs.pending && !self.queue_busy {
                 self.refresh_jobs();
                 changed = true;
             }
@@ -358,11 +487,13 @@ impl State {
                 folder,
                 raw: true,
                 compressed: true,
+                ..Title::default()
             },
             Title {
                 folder: "Another Movie (2010)".into(),
                 raw: false,
                 compressed: true,
+                ..Title::default()
             },
         ]);
         self.detail.value = Some(Detail {
@@ -390,6 +521,9 @@ impl State {
                 error: None,
                 remaining_seconds: Some(75.0),
                 transfer_bytes_per_second: None,
+                can_pause: true,
+                cleaning_up: false,
+                transfer_phase: None,
             }],
             next_before_id: None,
         });

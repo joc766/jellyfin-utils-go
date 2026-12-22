@@ -11,18 +11,21 @@ cargo run --locked -p media-desktop
 MEDIA_MANAGER_URL=http://127.0.0.1:8081 cargo run --locked -p media-desktop
 ```
 
-The first command connects to the Mac mini; the second shows how to select an isolated server. Library reads Movies and TV Shows from the selected location and displays both locations in the inspector. Use **Raw** and **Compressed** to filter, choose a sample position, then press **Play 12s** for the copy you want. Queue shows current work and paginated history; it follows the running job and periodically reconciles with the server.
+The first command connects to the Mac mini; the second shows how to select an isolated server. Library has separate **Local drive** and **Jellyfin** tabs, with **Raw** and **Compressed** views for Movies and TV Shows. **Local only** uses the server's copy comparison. Title cards load selected, cached and folder posters using the web app's order of preference. The inspector shows copies from both locations for the selected version. For compressed files, choose a sample position and press **Play 12s** for the copy you want.
 
-This iteration keeps job controls, transfers, encodes, disc workflows, editing, settings and cleanup in **Open web app**. It also defers artwork, storage totals, local-only and not-on-Jellyfin filters, VMAF presentation, Raw video and audio review, multi-file comparison, notifications, and packaging. The typed HTTP client is shared across views, so workflow-specific requests can be added without changing how the app connects. The inspector already carries side, path, revision and provenance for future playback comparisons, file actions and replacement previews.
+Queue separates running, waiting and paused jobs, follows live progress, and supports pause, resume, cancellation with confirmation, and moving waiting jobs up or down. Each action refreshes from the server; an out-of-date order is rejected instead of overriding another client's changes.
+
+Use **Open web app** to start transfers, encodes and disc workflows or to edit artwork, tags, settings and cleanup. Desktop still defers storage totals, the per-file Not on Jellyfin filter, VMAF presentation, Raw video and audio review, multi-file comparison, notifications, and packaging. The typed HTTP client is shared across views, so workflow-specific requests can be added without changing how the app connects. The inspector already carries side, path, revision and provenance for future playback comparisons, file actions and replacement previews.
 
 ```sh
 cargo test --locked
 cargo run --locked -p media-desktop -- --scene library --snap /path/to/library.png
 cargo run --locked -p media-desktop -- --scene queue --snap /path/to/queue.png
 MEDIA_MANAGER_URL=http://jacks-mac-mini:8080 cargo test --locked -p media-client --test contract live_library_queue_and_ranges -- --ignored --nocapture
+MEDIA_MANAGER_URL=http://jacks-mac-mini:8080 cargo test --locked -p media-desktop live_posters_decode_for_both_locations -- --ignored --nocapture
 ```
 
-The two screenshot scenes use offline fixtures. The integration check makes only reads, including a one-byte seek test for an available compressed movie on each side.
+The two screenshot scenes use offline fixtures. Live integration checks only read the server, including a one-byte seek test and poster decoding on both locations. To test queue changes on an isolated Go server, run `PANEL_TEST_RUNE=1 go test ./api -run '^TestDesktopQueueControls$' -count=1 -v` from the repository root.
 
 For a native playback smoke test, set `MEDIA_MANAGER_TEST_VIDEO` to a revisioned `/api/v1/media/play` URL for a movie longer than one minute and run `cargo run --locked -p media-desktop --example playback_probe`. This opens a real macOS window, seeks to 25%, checks pause/resume, and checks the presented video frame at the 12-second cutoff. Run once per location.
 
