@@ -1,0 +1,53 @@
+# Media Manager desktop plan
+
+Start with an Apple Silicon macOS client in Rust and Rune. Keep the mobile web app and CLI usable throughout. The first build should answer two questions: can I inspect a title and follow a job started on my phone, and can I seek through an encode on either drive without downloading the whole file?
+
+## Architecture
+
+```text
+Rune windows, menu bar, notifications
+             │ actions / snapshots
+Rust application state ── Rust HTTP client ── /api/v1 on the Mac mini
+             │                                      │
+   local UI preferences                    Go queue, SQLite, tools,
+                                           SanDisk and Jellyfin SSH
+```
+
+- Start with `http://jacks-mac-mini:8080/api/v1`, configurable for a test server. Keep access restricted to trusted devices on the tailnet. The server has no login; verify network restrictions before connecting another Mac. Never expose it publicly.
+- “Local drive” means the **server's** drive. Upload/download still moves media between SanDisk and Jellyfin. Never interpret a server path as a desktop filesystem path. A Finder reveal action would require a verified local mapping.
+- Closing or updating the app must leave the queue running. The desktop owns window layout, preferences, cached artwork and drafts. The server owns file presence, title matching, source provenance, settings, defaults, verification and every mutation. No embedded Go service, direct SQLite reads, SSH credentials or local FFmpeg dependency.
+- Use a separate Cargo workspace under `desktop/`: a UI-independent `media-client` crate (reqwest, Tokio, Serde, SSE) and a `media-desktop` binary (Rune and application state). Send typed updates to the UI, cancel obsolete reads and discard late responses after navigation or server changes. Keep network and image decoding off the rendering thread.
+
+## Parallel development
+
+| Work | Can start now | Coordination point |
+| --- | --- | --- |
+| Desktop UI | Build a resizable Library, title inspector and queue with fixtures. | UI reads application state; swap in the HTTP client without changing views. |
+| Client | Implement reads and per-job events against [v1](../api/openapi.yaml). Use the [Go client](../client/) as a behavior reference. | Test captured, sanitized responses and mock failures against the same types. |
+| Backend | Expand underspecified response schemas as each workflow needs them. | Compare fixtures to actual Go handlers in CI. Add optional fields compatibly; retain existing routes and behavior. |
+
+Use `desktop/rune` for the client and `development` for backend and web changes. Pull the latter into the desktop branch at integration points. Keep Go and Cargo builds independent. Use isolated media roots, state, ports and a disposable remote for mutation tests. Live checks are read-only. A desktop release should work against the deployed v1 baseline (`f665f8a`) without a server restart.
+
+Several v1 responses are generic JSON, including parts of jobs and settings. Title details mix `localPresent` with `Name` and `Revision`. Map wire names explicitly and tolerate added fields. Start with small typed models; consider generation once the schemas describe the responses completely.
+
+## Delivery order
+
+1. **Prove Rune and playback.** Pin a single Rune git revision and commit `Cargo.lock`. Build a minimal window, a virtualized list and a media view. Test `HEAD` and byte-range `GET /media/play` with side, path and revision. Use the same sample positions as the web app, stop at 12 seconds of playback, and close the stream when switching files. Test a known encode on both SanDisk and Jellyfin, seek near the end, check audio sync, and test unsupported codecs and interrupted connections. Verify macOS HTTP permissions in a packaged app. Preserve original compressed bytes. Keep an “Open in web app” fallback while investigating player gaps.
+2. **Read-only daily use.** Load `/config`, `/storage`, `/library/titles`, `/library/title`, `/jobs` and `/jobs/history`. Show Movies/TV, search, Local drive/Jellyfin, Raw/Compressed, Local only and Not on Jellyfin. Use a split view: title list, file comparison, collapsible inspector. Show multiple encodes per Raw, source evidence, tags, VMAF and per-file progress. A missing connection must never appear as an empty drive.
+3. **Queue and transfers.** Follow visible active jobs via `/jobs/{id}/events`. Reconnect for the latest snapshot, refresh `/jobs` periodically and on wake to discover work from other clients, and refresh affected titles on completion. Add pause/resume, cancel, reorder, transfer previews, verified uploads/downloads and explicit replacement. Display MB/s for transfers and kb/s or Mb/s for media. Add an optional menu-bar monitor and deduplicated completion/failure notifications while the app runs.
+4. **Review and encode.** Compare two versions at matching positions in a detachable window. Start with A/B switching; validate timing and bandwidth before synchronized playback. Use `/frame`, `/play` and `/audio/preview` for Raw review. Support source overrides and clearing, editable tags, VMAF, CRF defaults, two-pass bitrate, filters, audio language and track selection, stereo, passthrough and 5.1. Use `/jobs/preview` before submission and supply reviewed replacement revisions.
+5. **Disc and library management.** Add scan, rip, eject, safe disc numbering, progressive organization and corrections, metadata, artwork, settings and tools. Use keyboard navigation for episode review and native file drops for poster upload. Finish with destructive actions: individual file removal, empty titles and whole-title cleanup. Reuse `wholeTitle:true`, display every affected folder, respect configured ignored files and require the fresh fingerprint and explicit confirmation. Keep unbacked deletion separately acknowledged and server-authorized.
+6. **Release.** Test keyboard use, VoiceOver, resizing, sleep/wake and concurrent web edits. Run Rune headless scene tests and real macOS playback/notification checks. Package a local `.app`; handle signing and notarization before wider distribution. Track parity against the web workflows in the [project README](../README.md).
+
+## Backend changes to consider after the first build
+
+- **Retry safety:** today a submission returns `202` and `jobIds`. After a lost response, show “outcome unknown” and reconcile against jobs/history. Never automatically resend a write. Add server-side idempotency keys before enabling automatic submission retries.
+- **Queue discovery:** if polling costs too much or notifications arrive late, add a queue-wide change stream with snapshot recovery. Keep per-job SSE and polling for older servers.
+- **Library consistency:** refresh visible inventories on focus and after jobs, and poll while `checkingCopies` is true. If web and desktop repeatedly show stale edits, consider lightweight change notifications. On a conflict, refresh and require new review; never replay a stale confirmation.
+- **Capabilities:** introduce explicit feature flags if clients need to support multiple server releases with optional features. No new endpoint is required for the first read-only build.
+
+## Rune references
+
+Anomaly's [Rune framework](https://github.com/anomalyco/rune) is MIT-licensed and pre-release. Follow its [dependency guidance](https://github.com/anomalyco/rune/blob/dev/crates/rune/README.md); avoid a floating branch. The [OpenCode desktop manifest](https://github.com/anomalyco/opencode/blob/dev/packages/desktop/Cargo.toml) pinned `d2a013388cea7e5d9e11986ecf7d385a30f89bba` when reviewed. Treat that as a candidate to test. OpenCode's session and agent crates are unnecessary.
+
+Start from [hello](https://github.com/anomalyco/rune/tree/dev/examples/hello), [video-player](https://github.com/anomalyco/rune/tree/dev/examples/video-player) and [electron-port](https://github.com/anomalyco/rune/tree/dev/examples/electron-port). The [examples index](https://github.com/anomalyco/rune/blob/dev/examples/README.md) documents `--snap`, `--tree` and `--script` for repeatable UI checks. These examples demonstrate framework features; actual codec coverage, remote seeking and performance still need validation.
