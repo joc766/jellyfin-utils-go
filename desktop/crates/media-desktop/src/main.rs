@@ -117,7 +117,7 @@ fn fixture_details() -> media_client::FileInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use media_client::{Side, Tree};
+    use media_client::{Kind, Side, Tree};
     use rune::{Env, Runtime};
 
     fn demo(queue: bool) -> Runtime<State> {
@@ -154,20 +154,27 @@ mod tests {
     #[test]
     fn both_shelves_are_visible_and_project_version_is_independent() {
         let mut app = demo(false);
-        assert_eq!(app.state.tree, Tree::Compressed);
         assert!(app.find("title-Local drive-Example Movie (1976)").is_some());
         assert!(app.find("title-Jellyfin-Example Movie (1976)").is_some());
-        click(&mut app, "raw");
-        assert_eq!(app.state.tree, Tree::Raw);
+        assert!(app.find("raw").is_none());
+        assert!(app.find("compressed").is_none());
         click(&mut app, "title-Jellyfin-Example Movie (1976)");
         let project = app.state.project.as_ref().unwrap();
         assert_eq!(project.side, Side::Remote);
-        assert_eq!(project.tree, Tree::Raw);
+        assert_eq!(project.tree, Tree::Compressed);
+        click(&mut app, "raw");
+        assert_eq!(app.state.project.as_ref().unwrap().tree, Tree::Raw);
         click(&mut app, "compressed");
         assert_eq!(app.state.project.as_ref().unwrap().tree, Tree::Compressed);
         click(&mut app, "back-library");
-        assert_eq!(app.state.tree, Tree::Raw);
         assert!(app.state.project.is_none());
+        assert!(app.find("raw").is_none());
+        click(&mut app, "tv");
+        assert_eq!(app.state.kind, Kind::Tv);
+        assert!(app.find("title-Local drive-Example Movie (1976)").is_none());
+        click(&mut app, "movies");
+        assert_eq!(app.state.kind, Kind::Movie);
+        assert!(app.find("title-Local drive-Example Movie (1976)").is_some());
     }
 
     #[test]

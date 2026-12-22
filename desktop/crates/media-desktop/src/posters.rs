@@ -92,16 +92,24 @@ pub async fn load_image(
     cache: &ImageCache,
 ) -> Option<Pixels> {
     for url in urls {
+        if let Some(pixels) = cache.decoded(&url, size) {
+            return Some(pixels);
+        }
         if let Some(bytes) = cache.read(&url) {
             if let Some(pixels) = decode(bytes, size).await {
+                cache.store_decoded(&url, size, &pixels);
                 return Some(pixels);
             }
             cache.remove(&url);
         }
         let flight = cache.flight(&url).await;
         let _guard = flight.lock().await;
+        if let Some(pixels) = cache.decoded(&url, size) {
+            return Some(pixels);
+        }
         if let Some(bytes) = cache.read(&url) {
             if let Some(pixels) = decode(bytes, size).await {
+                cache.store_decoded(&url, size, &pixels);
                 return Some(pixels);
             }
             cache.remove(&url);
@@ -109,19 +117,20 @@ pub async fn load_image(
         let Ok(bytes) = client.poster_bytes(url.clone()).await else {
             continue;
         };
-        let cache = cache.clone();
+        let writer = cache.clone();
         let cache_url = url.clone();
         let pixels = tokio::task::spawn_blocking(move || {
             let (w, h, rgba) =
                 raster_rgba_contain(&bytes, size.0, size.1, ImageLimits::default()).ok()?;
-            cache.write(&cache_url, &bytes);
+            writer.write(&cache_url, &bytes);
             Some(Pixels::from_rgba(w, h, rgba))
         })
         .await
         .ok()
         .flatten();
-        if pixels.is_some() {
-            return pixels;
+        if let Some(pixels) = pixels {
+            cache.store_decoded(&url, size, &pixels);
+            return Some(pixels);
         }
     }
     None

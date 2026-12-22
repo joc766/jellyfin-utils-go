@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use media_client::{Job, Kind, Side, Title, Tree};
 use rune::tok::type_;
-use rune::{El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, col, el, row, text_input};
+use rune::{
+    Align, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, col, el, row, text_input,
+};
 
 use crate::state::State;
 use crate::view::{button, heading, load_status, muted, size, theme};
@@ -41,13 +43,12 @@ pub fn page(s: &State) -> El {
         .child(button("tv", "TV shows", s.kind == Kind::Tv, |s| {
             s.browse(Kind::Tv)
         }))
-        .child(version_tabs(s.tree, false))
         .child(
             search_field("library-search", "Search local and remote titles", &s.query)
                 .on_edit(|s: &mut State| &mut s.query)
-                .grow(1.0)
-                .min_w(100.0),
+                .w(260.0),
         )
+        .child(el().grow(1.0))
         .child(button(
             "local-only",
             "Local only",
@@ -119,33 +120,10 @@ fn matching_titles(s: &State, side: Side) -> Vec<Title> {
     let query = s.query.text.trim().to_lowercase();
     let shelf = s.shelf(side);
     let mut candidates = shelf.titles.value.clone().unwrap_or_default();
-    if side == Side::Local
-        && s.tree == Tree::Raw
-        && !s.local_only
-        && let Some(movies) = s
-            .catalog
-            .value
-            .as_ref()
-            .and_then(|catalog| catalog.movies.as_ref())
-    {
-        for movie in movies {
-            if !candidates.iter().any(|title| {
-                [&title.folder, &title.raw_folder, &title.compressed_folder]
-                    .contains(&&movie.folder)
-            }) {
-                candidates.push(Title {
-                    folder: movie.folder.clone(),
-                    ..Title::default()
-                });
-            }
-        }
-        candidates.sort_by_cached_key(|title| title.folder.to_lowercase());
-    }
     candidates.retain(|title| {
-        let draft = side == Side::Local && s.tree == Tree::Raw && !title.compressed && !title.raw;
         !(side == Side::Local && title.artwork_only)
-            && (title.has_tree(s.tree) || draft)
-            && (!s.local_only || missing_count(s, title) > 0)
+            && (title.raw || title.compressed)
+            && (!s.local_only || missing_text(s, title).is_some())
             && (title.folder.to_lowercase().contains(&query)
                 || title.raw_folder.to_lowercase().contains(&query)
                 || title.compressed_folder.to_lowercase().contains(&query)
@@ -155,12 +133,20 @@ fn matching_titles(s: &State, side: Side) -> Vec<Title> {
     candidates
 }
 
-fn missing_count(s: &State, title: &Title) -> usize {
-    s.missing
+fn missing_text(s: &State, title: &Title) -> Option<String> {
+    let counts = s
+        .missing
         .value
         .as_ref()
-        .and_then(|counts| counts.get(&title.folder))
-        .map_or(0, |counts| counts.count(s.tree))
+        .and_then(|counts| counts.get(&title.folder))?;
+    match (counts.count(Tree::Raw), counts.count(Tree::Compressed)) {
+        (0, 0) => None,
+        (raw, 0) => Some(format!("{raw} Raw missing from Jellyfin")),
+        (0, compressed) => Some(format!("{compressed} Compressed missing from Jellyfin")),
+        (raw, compressed) => Some(format!(
+            "{raw} Raw · {compressed} Compressed missing from Jellyfin"
+        )),
+    }
 }
 
 fn shelf_heading(s: &State, side: Side, count: usize) -> El {
@@ -195,10 +181,11 @@ fn shelf_heading(s: &State, side: Side, count: usize) -> El {
 fn card(s: &State, side: Side, title: &Title) -> El {
     let movie = s.movie(title);
     let label = movie.map_or_else(|| title.name(), |m| &m.title);
-    let version = if title.has_tree(s.tree) {
-        tree_name(s.tree)
-    } else {
-        "No local video"
+    let version = match (title.raw, title.compressed) {
+        (true, true) => "Raw + Compressed",
+        (true, false) => "Raw",
+        (false, true) => "Compressed",
+        (false, false) => "No local video",
     };
     let subtitle = movie
         .and_then(|m| m.year.as_ref())
@@ -209,12 +196,10 @@ fn card(s: &State, side: Side, title: &Title) -> El {
         .gap(5.0)
         .child(heading(label))
         .child(muted(subtitle));
-    if s.local_only {
-        labels = labels.child(muted(format!(
-            "{} {} missing from Jellyfin",
-            missing_count(s, title),
-            tree_name(s.tree)
-        )));
+    if s.local_only
+        && let Some(missing) = missing_text(s, title)
+    {
+        labels = labels.child(muted(missing));
     }
     if let Some(job) = s.jobs.value.iter().flat_map(|page| &page.jobs).find(|job| {
         !job.finished
@@ -241,26 +226,25 @@ fn card(s: &State, side: Side, title: &Title) -> El {
             .files
             .iter()
             .flat_map(|files| files.values())
-            .filter_map(|file| match s.tree {
-                Tree::Raw => file
-                    .raw_revision
-                    .as_ref()
-                    .filter(|rev| !rev.is_empty())
-                    .and(file.raw_bytes),
-                Tree::Compressed => file
-                    .output_revision
-                    .as_ref()
-                    .filter(|rev| !rev.is_empty())
-                    .and(file.output_bytes),
+            .flat_map(|file| {
+                [
+                    file.raw_revision
+                        .as_ref()
+                        .filter(|rev| !rev.is_empty())
+                        .and(file.raw_bytes),
+                    file.output_revision
+                        .as_ref()
+                        .filter(|rev| !rev.is_empty())
+                        .and(file.output_bytes),
+                ]
             })
+            .flatten()
             .sum();
         if bytes != 0 {
             labels = labels.child(muted(format!("{} local", size(bytes))));
         }
     }
-    if s.tree == Tree::Compressed
-        && let [score] = title.vmaf.as_slice()
-    {
+    if let [score] = title.vmaf.as_slice() {
         labels = labels.child(muted(format!(
             "VMAF {:.2} · {}",
             score.score,
@@ -313,29 +297,21 @@ pub fn tree_name(tree: Tree) -> &'static str {
     }
 }
 
-pub fn version_tabs(tree: Tree, project: bool) -> El {
+pub fn version_tabs(tree: Tree) -> El {
     row()
         .gap(4.0)
         .padding(3.0)
         .radius(8.0)
         .fill(theme().bg)
         .role("tablist")
-        .label(if project {
-            "Title file version"
-        } else {
-            "Library version"
-        })
+        .label("Title file version")
         .children(
             [("raw", Tree::Raw), ("compressed", Tree::Compressed)]
                 .into_iter()
                 .map(|(key, target)| {
                     button(key, tree_name(target), tree == target, move |s| {
-                        if project {
-                            if let Some(project) = &mut s.project {
-                                project.tree = target;
-                            }
-                        } else {
-                            s.tree = target;
+                        if let Some(project) = &mut s.project {
+                            project.tree = target;
                         }
                     })
                     .role("tab")
@@ -350,6 +326,7 @@ pub fn search_field(key: &'static str, label: &'static str, field: &TextEdit) ->
         .label(label)
         .placeholder(label, theme().text_secondary)
         .single_line()
+        .align_y(Align::Center)
         .h(34.0)
         .px(9.0)
         .radius(7.0)

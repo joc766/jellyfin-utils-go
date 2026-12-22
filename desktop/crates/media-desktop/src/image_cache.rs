@@ -3,11 +3,12 @@ use std::fs;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use media_client::Url;
+use rune::Pixels;
 use tokio::sync::Mutex;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -20,7 +21,15 @@ pub struct ImageCache {
 struct Inner {
     dir: Option<PathBuf>,
     flights: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    decoded: StdMutex<HashMap<String, Decoded>>,
 }
+
+struct Decoded {
+    pixels: Pixels,
+    stored: Instant,
+}
+
+const DECODED_CACHE_CAPACITY: usize = 512;
 
 impl ImageCache {
     pub fn new() -> Self {
@@ -36,6 +45,7 @@ impl ImageCache {
             inner: Arc::new(Inner {
                 dir: Some(dir),
                 flights: Mutex::new(HashMap::new()),
+                decoded: StdMutex::new(HashMap::new()),
             }),
         }
     }
@@ -46,8 +56,46 @@ impl ImageCache {
             inner: Arc::new(Inner {
                 dir: None,
                 flights: Mutex::new(HashMap::new()),
+                decoded: StdMutex::new(HashMap::new()),
             }),
         }
+    }
+
+    pub fn decoded(&self, url: &Url, size: (u32, u32)) -> Option<Pixels> {
+        let key = decoded_key(url, size);
+        let mut decoded = self.inner.decoded.lock().ok()?;
+        if let Some(entry) = decoded.get(&key)
+            && entry.stored.elapsed() <= ttl(url)
+        {
+            return Some(entry.pixels.clone());
+        }
+        decoded.remove(&key);
+        None
+    }
+
+    pub fn store_decoded(&self, url: &Url, size: (u32, u32), pixels: &Pixels) {
+        let Ok(mut decoded) = self.inner.decoded.lock() else {
+            return;
+        };
+        if decoded.len() >= DECODED_CACHE_CAPACITY {
+            decoded
+                .retain(|_, entry| entry.stored.elapsed() <= Duration::from_secs(7 * 24 * 60 * 60));
+            if decoded.len() >= DECODED_CACHE_CAPACITY
+                && let Some(oldest) = decoded
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.stored)
+                    .map(|(key, _)| key.clone())
+            {
+                decoded.remove(&oldest);
+            }
+        }
+        decoded.insert(
+            decoded_key(url, size),
+            Decoded {
+                pixels: pixels.clone(),
+                stored: Instant::now(),
+            },
+        );
     }
 
     #[cfg(test)]
@@ -161,6 +209,10 @@ fn ttl(url: &Url) -> Duration {
     } else {
         Duration::from_secs(60 * 60)
     }
+}
+
+fn decoded_key(url: &Url, size: (u32, u32)) -> String {
+    format!("{}:{}x{}", url.as_str(), size.0, size.1)
 }
 
 // Stable across restarts, unlike std's DefaultHasher.

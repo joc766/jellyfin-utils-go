@@ -72,8 +72,12 @@ pub struct Inspection {
     generation: u64,
 }
 
+fn shelf_index(kind: Kind, side: Side) -> usize {
+    kind as usize * 2 + side as usize
+}
+
 enum Update {
-    Titles(u64, Side, Result<Vec<Title>>),
+    Titles(u64, Kind, Side, Result<Vec<Title>>),
     Catalog(u64, Result<Catalog>),
     Missing(u64, Result<HashMap<String, MissingCopies>>),
     Detail(u64, Result<Detail>),
@@ -81,7 +85,7 @@ enum Update {
     Inspection(String, u64, Result<FileInfo>),
     Jobs(u64, Result<JobPage>),
     JobChange(Result<()>, Result<JobPage>),
-    Poster(Side, u64, String, Option<Pixels>),
+    Poster(usize, u64, String, Option<Pixels>),
     History(Result<JobPage>),
     Progress(Job),
     StreamClosed(u64),
@@ -94,11 +98,10 @@ pub struct State {
     pub queue_open: bool,
     pub history_open: bool,
     pub kind: Kind,
-    pub tree: Tree,
     pub query: TextEdit,
     pub library_scroll: f32,
     pub restore_library_scroll: bool,
-    pub shelves: [Shelf; 2],
+    pub shelves: [Shelf; 4],
     pub catalog: Load<Catalog>,
     pub local_only: bool,
     pub missing: Load<HashMap<String, MissingCopies>>,
@@ -144,7 +147,6 @@ impl State {
             queue_open: false,
             history_open: false,
             kind: Kind::Movie,
-            tree: Tree::Compressed,
             query: TextEdit::new(""),
             library_scroll: 0.0,
             restore_library_scroll: false,
@@ -226,13 +228,14 @@ impl State {
         let generation = self.title_generation;
         let kind = self.kind;
         for side in [Side::Local, Side::Remote] {
-            if let Some(request) = self.shelves[side as usize].request.take() {
+            let index = shelf_index(kind, side);
+            if let Some(request) = self.shelves[index].request.take() {
                 request.abort();
             }
             let request = self.spawn_request(move |client| async move {
-                Update::Titles(generation, side, client.titles(kind, side).await)
+                Update::Titles(generation, kind, side, client.titles(kind, side).await)
             });
-            let shelf = &mut self.shelves[side as usize];
+            let shelf = &mut self.shelves[index];
             if request.is_some() {
                 shelf.titles.start();
             }
@@ -281,10 +284,15 @@ impl State {
         self.close_project();
         let art = title.clone();
         self.restore_library_scroll = true;
+        let tree = if title.has_tree(Tree::Compressed) || !title.has_tree(Tree::Raw) {
+            Tree::Compressed
+        } else {
+            Tree::Raw
+        };
         self.project = Some(Project {
             title,
             side,
-            tree: self.tree,
+            tree,
             query: TextEdit::new(""),
             missing_only: false,
             poster: None,
@@ -343,19 +351,18 @@ impl State {
         }
         self.kind = kind;
         self.close_project();
-        for shelf in &mut self.shelves {
-            shelf.titles = Load::default();
-            shelf.posters.reset();
-        }
         self.missing = Load::default();
         self.refresh_library();
     }
 
     pub fn shelf(&self, side: Side) -> &Shelf {
-        &self.shelves[side as usize]
+        &self.shelves[shelf_index(self.kind, side)]
     }
 
     pub fn movie(&self, title: &Title) -> Option<&Movie> {
+        if self.kind != Kind::Movie {
+            return None;
+        }
         let movies = self.catalog.value.as_ref()?.movies.as_ref()?;
         movies
             .iter()
@@ -481,14 +488,15 @@ impl State {
     }
 
     pub fn reload_library(&mut self) {
-        for shelf in &mut self.shelves {
-            shelf.posters.reset();
+        for side in [Side::Local, Side::Remote] {
+            self.shelves[shelf_index(self.kind, side)].posters.reset();
         }
         self.refresh_library();
     }
 
     fn load_posters(&mut self, side: Side) {
-        let shelf = &mut self.shelves[side as usize];
+        let index = shelf_index(self.kind, side);
+        let shelf = &mut self.shelves[index];
         if let (Some(runtime), Some(client), Some(titles), Some(waker)) = (
             &self.runtime,
             &self.client,
@@ -505,7 +513,7 @@ impl State {
                 self.image_cache.clone(),
                 move |generation, folder, pixels| {
                     if send
-                        .send(Update::Poster(side, generation, folder, pixels))
+                        .send(Update::Poster(index, generation, folder, pixels))
                         .is_ok()
                     {
                         waker();
@@ -628,10 +636,12 @@ impl State {
         while let Ok(update) = self.receive.try_recv() {
             changed = true;
             match update {
-                Update::Titles(generation, side, result) if generation == self.title_generation => {
+                Update::Titles(generation, kind, side, result)
+                    if generation == self.title_generation =>
+                {
                     let loaded = result.is_ok();
-                    self.shelves[side as usize].titles.finish(result);
-                    if loaded {
+                    self.shelves[shelf_index(kind, side)].titles.finish(result);
+                    if loaded && kind == self.kind {
                         self.load_posters(side);
                     }
                 }
@@ -672,7 +682,7 @@ impl State {
                     self.next_jobs = Instant::now() + Duration::from_secs(4);
                     self.watch_active();
                 }
-                Update::Poster(side, generation, folder, pixels) => self.shelves[side as usize]
+                Update::Poster(index, generation, folder, pixels) => self.shelves[index]
                     .posters
                     .accept(generation, folder, pixels),
                 Update::History(result) => self.history.finish(result),

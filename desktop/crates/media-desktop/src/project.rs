@@ -145,7 +145,7 @@ fn files(s: &State, project: &Project) -> El {
         .sort_by_cached_key(|file| (file_label(s, file).to_lowercase(), file.name.to_lowercase()));
     pane = pane
         .child(heading(format!("Files · {}", matching.len())))
-        .child(version_tabs(project.tree, true))
+        .child(version_tabs(project.tree))
         .child(
             row()
                 .gap(8.0)
