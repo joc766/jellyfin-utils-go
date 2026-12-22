@@ -1,0 +1,659 @@
+use media_client::{FileCopy, Side, Stream, Tag, TitleFile, Tree};
+use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, text};
+
+use crate::library::{image, job_text, search_field, tree_name, version_tabs};
+use crate::player::Preview;
+use crate::state::{Inspection, Project, State};
+use crate::view::{body, button, heading, load_status, muted, size, theme};
+
+pub fn page(s: &State, project: &Project) -> El {
+    let movie = s.movie(&project.title);
+    let title = movie.map_or_else(|| project.title.name(), |movie| &movie.title);
+    let metadata = movie.map(|movie| {
+        [
+            movie.year.as_deref(),
+            movie.runtime.as_deref(),
+            movie.genre.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+    });
+    let overview = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(7.0)
+        .child(muted(if s.kind == media_client::Kind::Movie {
+            "Movie workspace"
+        } else {
+            "TV workspace"
+        }))
+        .child(heading(title))
+        .children(metadata.filter(|value| !value.is_empty()).map(muted))
+        .children(
+            movie
+                .and_then(|movie| movie.director.as_deref())
+                .filter(|value| !value.is_empty())
+                .map(muted),
+        )
+        .children(project.title.imdb().map(muted));
+    let poster = project
+        .poster
+        .as_ref()
+        .or_else(|| s.shelf(project.side).posters.get(&project.title.folder));
+    let artwork = col().gap(6.0).child(body("Artwork")).child(
+        row()
+            .gap(10.0)
+            .child(
+                col()
+                    .gap(4.0)
+                    .child(image(poster, (78.0, 117.0), "Poster"))
+                    .child(muted("Poster")),
+            )
+            .child(
+                col()
+                    .gap(4.0)
+                    .child(image(project.thumb.as_ref(), (208.0, 117.0), "Thumb"))
+                    .child(muted("Thumb")),
+            ),
+    );
+    let hero = row()
+        .w_full()
+        .padding(16.0)
+        .gap(16.0)
+        .radius(10.0)
+        .fill(theme().control_track)
+        .child(overview)
+        .child(artwork);
+    col()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(
+            row()
+                .gap(8.0)
+                .child(button(
+                    "back-library",
+                    "← Back to Library",
+                    false,
+                    State::close_project,
+                ))
+                .child(el().grow(1.0))
+                .child(button(
+                    "recheck-files",
+                    "Recheck files",
+                    false,
+                    State::refresh_detail,
+                )),
+        )
+        .child(
+            col()
+                .key("project-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(12.0)
+                .scroll(ScrollSpec::default())
+                .child(hero)
+                .child(files(s, project)),
+        )
+}
+
+fn files(s: &State, project: &Project) -> El {
+    let mut pane = col()
+        .key("files")
+        .w_full()
+        .padding(14.0)
+        .gap(9.0)
+        .radius(10.0)
+        .fill(theme().control_track);
+    let inventory = s.detail.value.as_ref().and_then(|detail| {
+        detail
+            .inventories
+            .iter()
+            .find(|inv| inv.tree == project.tree)
+    });
+    let local_error = inventory.and_then(|inv| inv.local_error.as_deref());
+    let remote_error = inventory.and_then(|inv| inv.remote_error.as_deref());
+    let query = project.query.text.trim().to_lowercase();
+    let mut matching: Vec<_> = s
+        .detail
+        .value
+        .iter()
+        .flat_map(|detail| &detail.files)
+        .filter(|file| {
+            file.tree == project.tree
+                && (!project.missing_only
+                    || (local_error.is_none()
+                        && remote_error.is_none()
+                        && file.remote.is_none()
+                        && file
+                            .local
+                            .as_ref()
+                            .is_some_and(|copy| copy.is_video() && !copy.read_only)))
+                && (file.name.to_lowercase().contains(&query)
+                    || file_label(s, file).to_lowercase().contains(&query)
+                    || file
+                        .remote
+                        .as_ref()
+                        .is_some_and(|copy| copy.name.to_lowercase().contains(&query)))
+        })
+        .collect();
+    matching
+        .sort_by_cached_key(|file| (file_label(s, file).to_lowercase(), file.name.to_lowercase()));
+    pane = pane
+        .child(heading(format!("Files · {}", matching.len())))
+        .child(version_tabs(project.tree, true))
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    search_field("file-search", "Find files", &project.query)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(|s: &mut State| {
+                            &mut s.project.as_mut().expect("project search field").query
+                        }),
+                )
+                .child(button(
+                    "not-on-jellyfin",
+                    "Not on Jellyfin",
+                    project.missing_only,
+                    |s| {
+                        if let Some(project) = &mut s.project {
+                            project.missing_only = !project.missing_only;
+                        }
+                    },
+                )),
+        );
+    if let Some(status) = load_status(&s.detail, "file comparison") {
+        pane = pane.child(status);
+    }
+    for (side, error) in [(Side::Local, local_error), (Side::Remote, remote_error)] {
+        if let Some(error) = error {
+            pane = pane.child(
+                text(format!("{side}: {error}"))
+                    .color(theme().text_secondary)
+                    .wrap(),
+            );
+        }
+    }
+    if matching.is_empty() && s.detail.value.is_some() {
+        pane = pane.child(muted("No files match this view."));
+    }
+    pane.children(
+        matching
+            .into_iter()
+            .map(|file| file_row(s, file, local_error.is_some(), remote_error.is_some())),
+    )
+}
+
+fn file_tag(file: &TitleFile) -> Option<&Tag> {
+    file.local
+        .as_ref()
+        .and_then(|copy| copy.tag.as_ref())
+        .or_else(|| file.remote.as_ref().and_then(|copy| copy.tag.as_ref()))
+}
+
+fn file_label(s: &State, file: &TitleFile) -> String {
+    let own = file_tag(file);
+    let source = file
+        .source
+        .as_ref()
+        .and_then(|source| source.file_id.as_deref())
+        .and_then(|id| {
+            s.detail
+                .value
+                .as_ref()?
+                .files
+                .iter()
+                .find(|raw| raw.id == id)
+        })
+        .and_then(file_tag);
+    let tag = if own.is_none_or(|tag| tag.role == "video") {
+        source.filter(|tag| tag.role == "episode").or(own)
+    } else {
+        own
+    };
+    let label = tag
+        .filter(|tag| !tag.label.is_empty())
+        .map_or(file.name.as_str(), |tag| &tag.label);
+    own.and_then(|tag| tag.version.as_deref())
+        .filter(|version| !version.is_empty())
+        .map_or_else(
+            || label.to_owned(),
+            |version| format!("{label} · {version}"),
+        )
+}
+
+fn file_row(s: &State, file: &TitleFile, local_error: bool, remote_error: bool) -> El {
+    let label = file_label(s, file);
+    let mut row_header = row().gap(6.0).items_center().child(body(&label).grow(1.0));
+    if let Some(copy) = &file.check {
+        if copy.verified {
+            row_header = row_header.child(muted("Verified copy"));
+        } else if copy.checking {
+            row_header = row_header.child(muted("Checking copy…"));
+        }
+    }
+    let mut card = col()
+        .key(file.id.clone())
+        .w_full()
+        .gap(6.0)
+        .py(8.0)
+        .child(row_header)
+        .child(
+            row()
+                .gap(10.0)
+                .child(location(s, file, &label, Side::Local, local_error))
+                .child(location(s, file, &label, Side::Remote, remote_error)),
+        );
+    if let Some(source) = &file.source {
+        if let Some(path) = &source.path {
+            card = card.child(muted(format!(
+                "Raw source ({}) · {}",
+                source.kind,
+                path.rsplit('/').next().unwrap_or(path)
+            )));
+        } else if source.kind == "none" {
+            card = card.child(muted("No Raw source linked"));
+        }
+    }
+    card
+}
+
+fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: bool) -> El {
+    let copy = match side {
+        Side::Local => &file.local,
+        Side::Remote => &file.remote,
+    };
+    let panel = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(5.0)
+        .radius(7.0)
+        .fill(theme().bg);
+    let Some(copy) = copy else {
+        return panel
+            .child(body(side.to_string()))
+            .child(muted(if unavailable {
+                "Unavailable"
+            } else {
+                "No copy"
+            }));
+    };
+    let tag = copy.tag.as_ref();
+    let mut descriptors = vec![tree_name(file.tree).to_owned(), size(copy.bytes)];
+    if let Some(height) = tag.and_then(|tag| tag.height).filter(|height| *height != 0) {
+        descriptors.push(format!("{height}p"));
+    }
+    if let Some(version) = tag
+        .and_then(|tag| tag.version.as_deref())
+        .filter(|version| !version.is_empty())
+    {
+        descriptors.push(version.to_owned());
+    }
+    let access = format!("File information · {side} · {label}");
+    let copy_target = copy.clone();
+    let title = label.to_owned();
+    let info_key = match side {
+        Side::Local => "info-local",
+        Side::Remote => "info-remote",
+    };
+    let job = s.jobs.value.iter().flat_map(|page| &page.jobs).find(|job| {
+        !job.finished
+            && job
+                .media
+                .as_ref()
+                .is_some_and(|media| match (side, media.kind.as_deref()) {
+                    (Side::Remote, Some("transfer")) => {
+                        media.output.as_deref().is_some_and(|path| {
+                            path.strip_suffix(&copy.path)
+                                .is_some_and(|base| base.ends_with('/'))
+                        })
+                    }
+                    (Side::Local, Some("transfer")) => {
+                        media.input.as_deref() == Some(copy.path.as_str())
+                    }
+                    (Side::Local, _) => {
+                        media.output.as_deref() == Some(copy.path.as_str())
+                            || media.input.as_deref() == Some(copy.path.as_str())
+                    }
+                    (Side::Remote, _) => false,
+                })
+    });
+    panel
+        .child(
+            row()
+                .items_center()
+                .gap(7.0)
+                .child(body(side.to_string()).grow(1.0))
+                .child(
+                    button(info_key, "ⓘ", false, move |s| {
+                        s.inspect(title.clone(), side, copy_target.clone())
+                    })
+                    .label(access),
+                ),
+        )
+        .child(muted(if copy.name.is_empty() {
+            &file.name
+        } else {
+            &copy.name
+        }))
+        .child(muted(descriptors.join(" · ")))
+        .children(job.map(|job| muted(job_text(job))))
+        .children(copy.vmaf.iter().map(|score| {
+            muted(format!(
+                "VMAF {:.2} · {}",
+                score.score,
+                if score.full { "Full" } else { "Sample" }
+            ))
+        }))
+}
+
+pub fn file_info(s: &State, info: &Inspection) -> El {
+    let tree = if info.copy.path.starts_with("raw/") {
+        Tree::Raw
+    } else {
+        Tree::Compressed
+    };
+    let filename = info.copy.path.rsplit('/').next().unwrap_or(&info.copy.path);
+    let mut content = col()
+        .key("file-info-scroll")
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(7.0)
+        .scroll(ScrollSpec::default())
+        .child(
+            text(filename.to_owned())
+                .color(theme().text_secondary)
+                .wrap(),
+        )
+        .child(property("Size", size(info.copy.bytes)));
+    if info.copy.modified != 0
+        && let Ok(date) = time::OffsetDateTime::from_unix_timestamp(info.copy.modified / 1000)
+    {
+        content = content.child(property(
+            "Modified",
+            date.format(time::macros::format_description!(
+                "[year]-[month]-[day] [hour]:[minute]:[second] UTC"
+            ))
+            .unwrap_or_default(),
+        ));
+    }
+    if let Some(probe) = info
+        .details
+        .value
+        .as_ref()
+        .and_then(|details| details.probe.as_ref())
+    {
+        let video = probe
+            .streams
+            .iter()
+            .find(|stream| stream.codec_type == "video");
+        if let Some(resolution) = video.and_then(resolution) {
+            content = content.child(property("Resolution", resolution));
+        }
+        if let Some(format) = &probe.format {
+            if let Some(duration) = positive(format.duration.as_deref()) {
+                let secs = duration as u64;
+                content = content.child(property(
+                    "Duration",
+                    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60),
+                ));
+            }
+            if let Some(rate) = bitrate(format.bit_rate.as_deref()) {
+                content = content.child(property("Overall bitrate", rate));
+            }
+            if let Some(name) = &format.format_name {
+                content = content.child(property("Container", name));
+            }
+        }
+        if let Some(video) = video {
+            content = content.child(property("Video", codec(video)));
+        }
+        for (index, track) in probe
+            .streams
+            .iter()
+            .filter(|stream| stream.codec_type == "audio")
+            .take(2)
+            .enumerate()
+        {
+            content = content.child(property(
+                format!("Audio {}", index + 1),
+                stream_summary(track),
+            ));
+        }
+    }
+    if info.copy.is_video() {
+        content = content.children(load_status(&info.details, "file information"));
+        if let Some(error) = info
+            .details
+            .value
+            .as_ref()
+            .and_then(|details| details.probe_error.as_deref())
+        {
+            content = content.child(text(error.to_owned()).color(theme().text).wrap());
+        }
+        if tree == Tree::Compressed {
+            content = content.child(sample_controls(s, info));
+        }
+        content = content.child(heading("Stream details"));
+        if let Some(probe) = info
+            .details
+            .value
+            .as_ref()
+            .and_then(|details| details.probe.as_ref())
+        {
+            for stream in &probe.streams {
+                content = content.child(
+                    col()
+                        .padding(8.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .fill(theme().bg)
+                        .child(body(format!(
+                            "#{} · {} · {}",
+                            stream.index,
+                            stream.codec_type,
+                            codec(stream)
+                        )))
+                        .child(
+                            text(stream_summary(stream))
+                                .color(theme().text_secondary)
+                                .wrap(),
+                        ),
+                );
+            }
+        }
+        if !info.details.pending {
+            content = content.child(row().child(button(
+                "probe",
+                if info.side == Side::Remote {
+                    "Run ffprobe on server"
+                } else {
+                    "Run ffprobe"
+                },
+                false,
+                |s| s.load_inspection(true),
+            )));
+        }
+        if let Some(encoding) = info
+            .details
+            .value
+            .as_ref()
+            .and_then(|details| details.encoding.as_ref())
+            .and_then(|encoding| encoding.as_object())
+        {
+            content = content.child(heading("Compression settings")).children(
+                encoding
+                    .iter()
+                    .filter(|(_, value)| !value.is_null())
+                    .map(|(key, value)| {
+                        property(
+                            key,
+                            value
+                                .as_str()
+                                .map_or_else(|| value.to_string(), str::to_owned),
+                        )
+                    }),
+            );
+        }
+    }
+    el().absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .padding(24.0)
+        .center()
+        .fill(Color::BLACK.alpha(0.65))
+        .child(
+            col()
+                .key("file-info")
+                .role("dialog")
+                .label("File information")
+                .modal(true, State::close_inspection)
+                .w(620.0)
+                .h_full()
+                .max_h(690.0)
+                .padding(16.0)
+                .gap(12.0)
+                .radius(12.0)
+                .fill(theme().control_track)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(4.0)
+                                .child(muted(format!("{} · {}", info.side, tree_name(tree))))
+                                .child(heading(&info.label)),
+                        )
+                        .child(button(
+                            "close-file-info",
+                            "Close",
+                            false,
+                            State::close_inspection,
+                        )),
+                )
+                .child(content),
+        )
+}
+
+fn property(label: impl Into<String>, value: impl Into<String>) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .py(3.0)
+        .child(muted(label).grow(1.0))
+        .child(body(value))
+}
+
+fn codec(stream: &Stream) -> String {
+    match stream.codec_name.as_deref() {
+        Some("h264") => "H.264".into(),
+        Some("hevc") => "H.265".into(),
+        Some("ac3") => "AC-3".into(),
+        Some("eac3") => "E-AC-3".into(),
+        Some("truehd") => "TrueHD".into(),
+        Some(codec) => codec.to_uppercase(),
+        None => "Unknown codec".into(),
+    }
+}
+
+fn resolution(stream: &Stream) -> Option<String> {
+    let (w, h) = (stream.width?, stream.height?);
+    (w > 0 && h > 0).then(|| format!("{w} × {h}"))
+}
+
+fn positive(value: Option<&str>) -> Option<f64> {
+    value?
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite() && *number > 0.0)
+}
+
+fn bitrate(value: Option<&str>) -> Option<String> {
+    positive(value).map(|rate| {
+        if rate >= 1e6 {
+            format!("{:.2} Mb/s", rate / 1e6)
+        } else {
+            format!("{:.1} kb/s", rate / 1000.0)
+        }
+    })
+}
+
+fn stream_summary(stream: &Stream) -> String {
+    let tags = stream.tags.as_ref();
+    let details = [
+        Some(codec(stream)),
+        resolution(stream),
+        stream.channels.map(|n| format!("{n} channels")),
+        stream.channel_layout.clone(),
+        positive(stream.sample_rate.as_deref()).map(|rate| format!("{} kHz", rate / 1000.0)),
+        bitrate(stream.bit_rate.as_deref()),
+        tags.and_then(|tags| tags.language.as_deref())
+            .filter(|lang| *lang != "und")
+            .map(str::to_uppercase),
+        tags.and_then(|tags| tags.title.clone()),
+    ];
+    details
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn sample_controls(s: &State, info: &Inspection) -> El {
+    let mut controls = row().gap(5.0).items_center().child(muted("Sample:"));
+    for position in [0, 10, 25, 50, 75, 90] {
+        controls = controls.child(button(
+            format!("sample-{position}"),
+            format!("{position}%"),
+            s.position == position,
+            move |s| s.position = position,
+        ));
+    }
+    let copy: FileCopy = info.copy.clone();
+    let (label, side) = (info.label.clone(), info.side);
+    controls.child(button("play", "Play 12s", false, move |s| {
+        s.start_preview(label.clone(), side, &copy)
+    }))
+}
+
+pub fn player(preview: &Preview) -> El {
+    let mut controls = row()
+        .gap(10.0)
+        .items_center()
+        .child(heading(&preview.title).grow(1.0));
+    if let Some(action) = preview.playback_action() {
+        controls = controls.child(button("pause-preview", action, false, |s| {
+            if let Some(preview) = &mut s.preview {
+                preview.toggle_pause();
+            }
+        }));
+    }
+    col()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(9.0)
+        .child(
+            controls.child(button("close-preview", "Close preview", false, |s| {
+                s.preview = None
+            })),
+        )
+        .child(
+            el().key("video")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .fill(theme().control_track)
+                .video(&preview.player, SurfaceFit::Fit),
+        )
+        .child(muted(format!("{} · {}", preview.side, preview.status())))
+}

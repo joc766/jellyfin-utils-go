@@ -3,15 +3,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use media_client::{
-    Client, DEFAULT_SERVER, Detail, FileCopy, Job, JobAction, JobPage, Kind, MissingCopies, Result,
-    Side, Title, TitleFile, Tree,
+    Catalog, Client, DEFAULT_SERVER, Detail, FileCopy, FileInfo, Job, JobAction, JobPage, Kind,
+    MissingCopies, Movie, Result, Side, Title, TitleFile, Tree,
 };
 use rune::{Pixels, TextEdit, Tx, Waker};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
 use crate::player::Preview;
-use crate::posters::Posters;
+use crate::posters::{Posters, load_image};
 
 pub struct Load<T> {
     pub value: Option<T>,
@@ -44,13 +44,40 @@ impl<T> Load<T> {
     }
 }
 
+#[derive(Default)]
+pub struct Shelf {
+    pub titles: Load<Vec<Title>>,
+    pub posters: Posters,
+    request: Option<JoinHandle<()>>,
+}
+
+pub struct Project {
+    pub title: Title,
+    pub side: Side,
+    pub tree: Tree,
+    pub query: TextEdit,
+    pub missing_only: bool,
+    pub poster: Option<Pixels>,
+    pub thumb: Option<Pixels>,
+}
+
+pub struct Inspection {
+    pub label: String,
+    pub side: Side,
+    pub copy: FileCopy,
+    pub details: Load<FileInfo>,
+}
+
 enum Update {
-    Titles(u64, Result<Vec<Title>>),
+    Titles(u64, Side, Result<Vec<Title>>),
+    Catalog(u64, Result<Catalog>),
     Missing(u64, Result<HashMap<String, MissingCopies>>),
     Detail(u64, Result<Detail>),
+    Artwork(u64, Option<Pixels>, Option<Pixels>),
+    Inspection(u64, Result<FileInfo>),
     Jobs(u64, Result<JobPage>),
     JobChange(Result<()>, Result<JobPage>),
-    Poster(u64, String, Option<Pixels>),
+    Poster(Side, u64, String, Option<Pixels>),
     History(Result<JobPage>),
     Progress(Job),
     StreamClosed(u64),
@@ -63,15 +90,17 @@ pub struct State {
     pub queue_open: bool,
     pub history_open: bool,
     pub kind: Kind,
-    pub side: Side,
     pub tree: Tree,
     pub query: TextEdit,
-    pub folder: Option<String>,
-    pub titles: Load<Vec<Title>>,
+    pub library_scroll: f32,
+    pub restore_library_scroll: bool,
+    pub shelves: [Shelf; 2],
+    pub catalog: Load<Catalog>,
     pub local_only: bool,
     pub missing: Load<HashMap<String, MissingCopies>>,
-    pub posters: Posters,
+    pub project: Option<Project>,
     pub detail: Load<Detail>,
+    pub inspection: Option<Inspection>,
     pub jobs: Load<JobPage>,
     pub queue_busy: bool,
     pub queue_error: Option<String>,
@@ -84,11 +113,15 @@ pub struct State {
     send: Sender<Update>,
     receive: Receiver<Update>,
     waker: Option<Waker>,
-    title_request: Option<JoinHandle<()>>,
+    catalog_request: Option<JoinHandle<()>>,
     missing_request: Option<JoinHandle<()>>,
     detail_request: Option<JoinHandle<()>>,
+    artwork_request: Option<JoinHandle<()>>,
+    inspection_request: Option<JoinHandle<()>>,
     title_generation: u64,
     detail_generation: u64,
+    artwork_generation: u64,
+    inspection_generation: u64,
     job_generation: u64,
     job_request: Option<JoinHandle<()>>,
     watched: Option<(u64, JoinHandle<()>)>,
@@ -107,15 +140,17 @@ impl State {
             queue_open: false,
             history_open: false,
             kind: Kind::Movie,
-            side: Side::Local,
             tree: Tree::Compressed,
             query: TextEdit::new(""),
-            folder: None,
-            titles: Load::default(),
+            library_scroll: 0.0,
+            restore_library_scroll: false,
+            shelves: std::array::from_fn(|_| Shelf::default()),
+            catalog: Load::default(),
             local_only: false,
             missing: Load::default(),
-            posters: Posters::default(),
+            project: None,
             detail: Load::default(),
+            inspection: None,
             jobs: Load::default(),
             queue_busy: false,
             queue_error: None,
@@ -128,11 +163,15 @@ impl State {
             send,
             receive,
             waker: None,
-            title_request: None,
+            catalog_request: None,
             missing_request: None,
             detail_request: None,
+            artwork_request: None,
+            inspection_request: None,
             title_generation: 0,
             detail_generation: 0,
+            artwork_generation: 0,
+            inspection_generation: 0,
             job_generation: 0,
             job_request: None,
             watched: None,
@@ -179,22 +218,34 @@ impl State {
 
     pub fn refresh_library(&mut self) {
         self.next_library = Instant::now() + Duration::from_secs(30);
-        if let Some(task) = self.title_request.take() {
-            task.abort();
-        }
         self.title_generation += 1;
         let generation = self.title_generation;
-        let (kind, side) = (self.kind, self.side);
-        self.title_request = self.spawn_request(move |client| async move {
-            Update::Titles(generation, client.titles(kind, side).await)
-        });
-        if self.title_request.is_some() {
-            self.titles.start();
+        let kind = self.kind;
+        for side in [Side::Local, Side::Remote] {
+            if let Some(request) = self.shelves[side as usize].request.take() {
+                request.abort();
+            }
+            let request = self.spawn_request(move |client| async move {
+                Update::Titles(generation, side, client.titles(kind, side).await)
+            });
+            let shelf = &mut self.shelves[side as usize];
+            if request.is_some() {
+                shelf.titles.start();
+            }
+            shelf.request = request;
+        }
+        if let Some(request) = self.catalog_request.take() {
+            request.abort();
+        }
+        if kind == Kind::Movie {
+            self.catalog_request = self.spawn_request(move |client| async move {
+                Update::Catalog(generation, client.movies().await)
+            });
         }
         if let Some(request) = self.missing_request.take() {
             request.abort();
         }
-        if self.local_only && side == Side::Local {
+        if self.local_only {
             self.missing_request = self.spawn_request(move |client| async move {
                 Update::Missing(generation, client.local_only(kind).await)
             });
@@ -205,12 +256,12 @@ impl State {
         self.refresh_detail();
     }
 
-    fn refresh_detail(&mut self) {
+    pub fn refresh_detail(&mut self) {
         if let Some(task) = self.detail_request.take() {
             task.abort();
         }
         self.detail_generation += 1;
-        let Some(folder) = self.folder.clone() else {
+        let Some(folder) = self.project.as_ref().map(|p| p.title.folder.clone()) else {
             return;
         };
         let (kind, generation) = (self.kind, self.detail_generation);
@@ -222,69 +273,165 @@ impl State {
         }
     }
 
-    pub fn select_title(&mut self, folder: Option<String>) {
-        self.folder = folder;
-        self.detail = Load::default();
-        self.preview = None;
+    pub fn open_project(&mut self, title: Title, side: Side) {
+        self.close_project();
+        let art = title.clone();
+        self.restore_library_scroll = true;
+        self.project = Some(Project {
+            title,
+            side,
+            tree: self.tree,
+            query: TextEdit::new(""),
+            missing_only: false,
+            poster: None,
+            thumb: None,
+        });
+        let generation = self.artwork_generation;
+        let other = if side == Side::Local {
+            Side::Remote
+        } else {
+            Side::Local
+        };
+        let alternate = self
+            .shelf(other)
+            .titles
+            .value
+            .iter()
+            .flatten()
+            .find(|title| {
+                title.folder == art.folder
+                    || art
+                        .imdb()
+                        .is_some_and(|id| title.imdb().as_deref() == Some(&id))
+            })
+            .cloned();
+        self.artwork_request = self.spawn_request(move |client| async move {
+            let mut poster_urls = client.poster_urls(&art, side);
+            let mut thumb_urls = client.thumb_urls(&art, side);
+            if let Some(alternate) = alternate {
+                poster_urls.extend(client.poster_urls(&alternate, other));
+                thumb_urls.extend(client.thumb_urls(&alternate, other));
+            }
+            let (poster, thumb) = tokio::join!(
+                load_image(&client, poster_urls, (320, 480)),
+                load_image(&client, thumb_urls, (480, 270)),
+            );
+            Update::Artwork(generation, poster, thumb)
+        });
         self.refresh_detail();
     }
 
-    pub fn browse(&mut self, kind: Kind, side: Side) {
-        if (kind, side) == (self.kind, self.side) {
+    pub fn close_project(&mut self) {
+        self.close_inspection();
+        self.project = None;
+        self.detail = Load::default();
+        self.artwork_generation += 1;
+        if let Some(request) = self.artwork_request.take() {
+            request.abort();
+        }
+        self.refresh_detail();
+    }
+
+    pub fn browse(&mut self, kind: Kind) {
+        if kind == self.kind {
             return;
         }
-        (self.kind, self.side) = (kind, side);
-        self.select_title(None);
-        self.titles = Load::default();
+        self.kind = kind;
+        self.close_project();
+        for shelf in &mut self.shelves {
+            shelf.titles = Load::default();
+            shelf.posters.reset();
+        }
         self.missing = Load::default();
-        self.posters.reset();
         self.refresh_library();
+    }
+
+    pub fn shelf(&self, side: Side) -> &Shelf {
+        &self.shelves[side as usize]
+    }
+
+    pub fn movie(&self, title: &Title) -> Option<&Movie> {
+        let movies = self.catalog.value.as_ref()?.movies.as_ref()?;
+        movies
+            .iter()
+            .find(|movie| movie.folder == title.folder || movie.folder == title.raw_folder)
+            .or_else(|| {
+                let id = title.imdb()?;
+                movies.iter().find(|movie| movie.imdb == id)
+            })
     }
 
     pub fn toggle_local_only(&mut self) {
         self.local_only = !self.local_only;
         self.missing = Load::default();
-        self.select_title(None);
         self.refresh_library();
     }
 
-    pub fn browse_tree(&mut self, tree: Tree) {
-        if tree == self.tree {
-            return;
-        }
-        self.tree = tree;
+    pub fn close_inspection(&mut self) {
+        self.inspection = None;
         self.preview = None;
-        if self.folder.as_ref().is_some_and(|folder| {
-            !self
-                .titles
-                .value
-                .iter()
-                .flatten()
-                .any(|title| &title.folder == folder && title.has_tree(tree))
-        }) {
-            self.select_title(None);
+        self.inspection_generation += 1;
+        if let Some(task) = self.inspection_request.take() {
+            task.abort();
+        }
+    }
+
+    pub fn inspect(&mut self, label: String, side: Side, copy: FileCopy) {
+        self.close_inspection();
+        self.inspection = Some(Inspection {
+            label,
+            side,
+            copy,
+            details: Load::default(),
+        });
+        self.load_inspection(false);
+    }
+
+    pub fn load_inspection(&mut self, refresh: bool) {
+        let Some(info) = self.inspection.as_ref().filter(|info| info.copy.is_video()) else {
+            return;
+        };
+        let (side, copy) = (info.side, info.copy.clone());
+        self.inspection_generation += 1;
+        let generation = self.inspection_generation;
+        if let Some(request) = self.inspection_request.take() {
+            request.abort();
+        }
+        self.inspection_request = self.spawn_request(move |client| async move {
+            Update::Inspection(generation, client.file_info(side, &copy, refresh).await)
+        });
+        if self.inspection_request.is_some()
+            && let Some(info) = &mut self.inspection
+        {
+            info.details.start();
         }
     }
 
     pub fn reload_library(&mut self) {
-        self.posters.reset();
+        for shelf in &mut self.shelves {
+            shelf.posters.reset();
+        }
         self.refresh_library();
     }
 
-    fn load_posters(&mut self) {
-        if let (Some(runtime), Some(client), Some(titles), Some(waker)) =
-            (&self.runtime, &self.client, &self.titles.value, &self.waker)
-        {
+    fn load_posters(&mut self, side: Side) {
+        let shelf = &mut self.shelves[side as usize];
+        if let (Some(runtime), Some(client), Some(titles), Some(waker)) = (
+            &self.runtime,
+            &self.client,
+            &shelf.titles.value,
+            &self.waker,
+        ) {
             let send = self.send.clone();
             let waker = waker.clone();
-            self.posters.load(
+            shelf.posters.load(
                 runtime,
                 client.clone(),
-                self.side,
+                side,
                 titles,
                 move |generation, folder, pixels| {
                     if send
-                        .send(Update::Poster(generation, folder, pixels))
+                        .send(Update::Poster(side, generation, folder, pixels))
                         .is_ok()
                     {
                         waker();
@@ -407,18 +554,36 @@ impl State {
         while let Ok(update) = self.receive.try_recv() {
             changed = true;
             match update {
-                Update::Titles(generation, result) if generation == self.title_generation => {
+                Update::Titles(generation, side, result) if generation == self.title_generation => {
                     let loaded = result.is_ok();
-                    self.titles.finish(result);
+                    self.shelves[side as usize].titles.finish(result);
                     if loaded {
-                        self.load_posters();
+                        self.load_posters(side);
                     }
+                }
+                Update::Catalog(generation, result) if generation == self.title_generation => {
+                    self.catalog.finish(result);
                 }
                 Update::Detail(generation, result) if generation == self.detail_generation => {
                     self.detail.finish(result)
                 }
                 Update::Missing(generation, result) if generation == self.title_generation => {
                     self.missing.finish(result);
+                }
+                Update::Artwork(generation, poster, thumb)
+                    if generation == self.artwork_generation =>
+                {
+                    if let Some(project) = &mut self.project {
+                        project.poster = poster;
+                        project.thumb = thumb;
+                    }
+                }
+                Update::Inspection(generation, result)
+                    if generation == self.inspection_generation =>
+                {
+                    if let Some(inspection) = &mut self.inspection {
+                        inspection.details.finish(result);
+                    }
                 }
                 Update::Jobs(generation, result) if generation == self.job_generation => {
                     self.jobs.finish(result);
@@ -431,9 +596,9 @@ impl State {
                     self.next_jobs = Instant::now() + Duration::from_secs(4);
                     self.watch_active();
                 }
-                Update::Poster(generation, folder, pixels) => {
-                    self.posters.accept(generation, folder, pixels)
-                }
+                Update::Poster(side, generation, folder, pixels) => self.shelves[side as usize]
+                    .posters
+                    .accept(generation, folder, pixels),
                 Update::History(result) => self.history.finish(result),
                 Update::Progress(job) => {
                     let finished = job.finished;
@@ -478,17 +643,16 @@ impl State {
     }
 
     pub fn fixture(&mut self, queue: bool) {
-        let folder = "Example Movie (1976)".to_owned();
         self.offline = true;
         self.queue_open = queue;
-        self.folder = Some(folder.clone());
-        self.titles.value = Some(vec![
-            Title {
-                folder,
-                raw: true,
-                compressed: true,
-                ..Title::default()
-            },
+        let title = Title {
+            folder: "Example Movie (1976)".into(),
+            raw: true,
+            compressed: true,
+            ..Title::default()
+        };
+        self.shelves[0].titles.value = Some(vec![
+            title.clone(),
             Title {
                 folder: "Another Movie (2010)".into(),
                 raw: false,
@@ -496,21 +660,7 @@ impl State {
                 ..Title::default()
             },
         ]);
-        self.detail.value = Some(Detail {
-            inventories: Vec::new(),
-            files: vec![TitleFile {
-                id: "compressed/example".into(),
-                name: "Example Movie - CRF 18.mp4".into(),
-                tree: Tree::Compressed,
-                local: Some(FileCopy {
-                    path: "compressed/movie/Example Movie/Example Movie - CRF 18.mp4".into(),
-                    revision: "demo".into(),
-                    bytes: 5_400_000_000,
-                }),
-                remote: None,
-                source: None,
-            }],
-        });
+        self.shelves[1].titles.value = Some(vec![title]);
         self.jobs.value = Some(JobPage {
             jobs: vec![Job {
                 id: 217,
@@ -524,8 +674,39 @@ impl State {
                 can_pause: true,
                 cleaning_up: false,
                 transfer_phase: None,
+                media: None,
+                encode_pass: None,
             }],
             next_before_id: None,
+        });
+    }
+
+    pub fn fixture_project(&mut self) {
+        self.fixture(false);
+        let title = self.shelves[0].titles.value.as_ref().unwrap()[0].clone();
+        self.open_project(title, Side::Local);
+        self.detail.value = Some(Detail {
+            inventories: Vec::new(),
+            files: vec![TitleFile {
+                id: "compressed/example".into(),
+                name: "Example Movie - CRF 18.mp4".into(),
+                tree: Tree::Compressed,
+                local: Some(FileCopy {
+                    path: "compressed/movie/Example Movie/Example Movie - CRF 18.mp4".into(),
+                    revision: "demo".into(),
+                    bytes: 5_400_000_000,
+                    tag: Some(media_client::Tag {
+                        role: "feature".into(),
+                        label: "Main feature".into(),
+                        version: Some("CRF 18".into()),
+                        height: Some(1080),
+                    }),
+                    ..FileCopy::default()
+                }),
+                remote: None,
+                source: None,
+                check: None,
+            }],
         });
     }
 }

@@ -10,6 +10,7 @@ fn media_url_preserves_server_path_and_revision() {
         path: "compressed/movie/Mémoire #1 & 2/Film + cut.mp4".into(),
         revision: "20:100:3".into(),
         bytes: 20,
+        ..FileCopy::default()
     };
     let url = client.media_url(Side::Remote, &file);
     assert_eq!(url.path(), "/api/v1/media/play");
@@ -38,6 +39,8 @@ async fn live_library_queue_and_ranges() {
     );
     let _ = tv.unwrap();
     let _ = client.local_only(Kind::Movie).await.unwrap();
+    let catalog = client.movies().await.unwrap();
+    assert!(catalog.movies.is_some());
     let history = history.unwrap();
     let jobs = jobs.unwrap();
     if let Some(job) = jobs.jobs.first().or_else(|| history.jobs.first()) {
@@ -105,7 +108,34 @@ async fn live_library_queue_and_ranges() {
             format!("bytes {offset}-{offset}/{}", file.bytes)
         );
         assert_eq!(range.bytes().await.unwrap().len(), 1);
-        println!("Verified {side}: {}", title.folder);
+        let inspection = client.file_info(side, file, false).await.unwrap();
+        let probe = inspection.probe.expect("ffprobe result");
+        assert!(
+            probe
+                .streams
+                .iter()
+                .any(|stream| stream.codec_type == "video")
+        );
+        let mut stale = file.clone();
+        stale.revision.push_str("-stale");
+        assert!(
+            client
+                .file_info(side, &stale, false)
+                .await
+                .unwrap_err()
+                .contains("File changed")
+        );
+        let codecs: Vec<_> = probe
+            .streams
+            .iter()
+            .map(|stream| {
+                (
+                    stream.codec_type.as_str(),
+                    stream.codec_name.as_deref().unwrap_or("?"),
+                )
+            })
+            .collect();
+        println!("Verified {side}: {} · {codecs:?}", title.folder);
     }
 }
 

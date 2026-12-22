@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use media_client::{Client, Side, Title};
+use media_client::{Client, Side, Title, Url};
 use rune::{ImageLimits, Pixels, raster_rgba_contain};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -68,24 +68,7 @@ impl Posters {
                     };
                     let client = client.clone();
                     downloads.spawn(async move {
-                        for url in urls {
-                            let Ok(bytes) = client.poster_bytes(url).await else {
-                                continue;
-                            };
-                            let pixels = tokio::task::spawn_blocking(move || {
-                                let (w, h, rgba) =
-                                    raster_rgba_contain(&bytes, 160, 240, ImageLimits::default())
-                                        .ok()?;
-                                Some(Pixels::from_rgba(w, h, rgba))
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                            if pixels.is_some() {
-                                return (folder, pixels);
-                            }
-                        }
-                        (folder, None)
+                        (folder, load_image(&client, urls, (160, 240)).await)
                     });
                 }
                 match downloads.join_next().await {
@@ -96,6 +79,26 @@ impl Posters {
             }
         }));
     }
+}
+
+pub async fn load_image(client: &Client, urls: Vec<Url>, size: (u32, u32)) -> Option<Pixels> {
+    for url in urls {
+        let Ok(bytes) = client.poster_bytes(url).await else {
+            continue;
+        };
+        let pixels = tokio::task::spawn_blocking(move || {
+            let (w, h, rgba) =
+                raster_rgba_contain(&bytes, size.0, size.1, ImageLimits::default()).ok()?;
+            Some(Pixels::from_rgba(w, h, rgba))
+        })
+        .await
+        .ok()
+        .flatten();
+        if pixels.is_some() {
+            return pixels;
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
-use reqwest::Url;
+pub use reqwest::Url;
 use serde::{Deserialize, de::DeserializeOwned};
 
 pub const DEFAULT_SERVER: &str = "http://jacks-mac-mini:8080";
@@ -73,11 +73,14 @@ pub struct Title {
     #[serde(default)]
     pub artwork_only: bool,
     pub artwork: Option<String>,
+    pub thumb: Option<String>,
     pub poster_path: Option<String>,
     #[serde(default)]
     pub has_poster: bool,
     #[serde(default)]
     pub selected_poster: bool,
+    #[serde(rename = "VMAF", default)]
+    pub vmaf: Vec<Quality>,
 }
 
 impl Title {
@@ -94,7 +97,7 @@ impl Title {
             .map_or(&self.folder, |(name, _)| name.trim_end())
     }
 
-    fn imdb(&self) -> Option<String> {
+    pub fn imdb(&self) -> Option<String> {
         let (_, tag) = self.folder.strip_suffix(']')?.rsplit_once('[')?;
         let tag = tag.to_ascii_lowercase();
         let id = tag.strip_prefix("imdbid-").unwrap_or(&tag);
@@ -102,6 +105,42 @@ impl Title {
         ((5..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
             .then(|| id.to_owned())
     }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Quality {
+    pub score: f64,
+    pub full: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Catalog {
+    pub movies: Option<Vec<Movie>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Movie {
+    pub folder: String,
+    pub title: String,
+    #[serde(rename = "IMDb")]
+    pub imdb: String,
+    pub year: Option<String>,
+    pub runtime: Option<String>,
+    pub genre: Option<String>,
+    pub director: Option<String>,
+    pub files: Option<HashMap<String, MovieFile>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MovieFile {
+    pub raw_bytes: Option<u64>,
+    pub output_bytes: Option<u64>,
+    pub raw_revision: Option<String>,
+    pub output_revision: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,21 +181,95 @@ pub struct TitleFile {
     pub local: Option<FileCopy>,
     pub remote: Option<FileCopy>,
     pub source: Option<Source>,
+    pub check: Option<CopyCheck>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Source {
     pub kind: String,
     pub path: Option<String>,
+    #[serde(rename = "fileId")]
+    pub file_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CopyCheck {
+    pub verified: bool,
+    pub checking: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct FileCopy {
     pub path: String,
+    #[serde(rename = "Name", default)]
+    pub name: String,
     #[serde(rename = "Revision")]
     pub revision: String,
     #[serde(rename = "Bytes")]
     pub bytes: u64,
+    #[serde(rename = "Modified", default)]
+    pub modified: i64,
+    #[serde(rename = "Tag")]
+    pub tag: Option<Tag>,
+    #[serde(rename = "VMAF", default)]
+    pub vmaf: Vec<Quality>,
+    #[serde(rename = "ReadOnly", default)]
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Tag {
+    pub role: String,
+    pub label: String,
+    pub version: Option<String>,
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct FileInfo {
+    pub revision: String,
+    pub probe: Option<Probe>,
+    pub probe_error: Option<String>,
+    pub encoding: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Probe {
+    #[serde(default)]
+    pub streams: Vec<Stream>,
+    pub format: Option<Format>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Format {
+    pub format_name: Option<String>,
+    pub duration: Option<String>,
+    pub bit_rate: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Stream {
+    pub index: u32,
+    pub codec_type: String,
+    pub codec_name: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub channels: Option<u32>,
+    pub channel_layout: Option<String>,
+    pub bit_rate: Option<String>,
+    pub sample_rate: Option<String>,
+    pub tags: Option<StreamTags>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StreamTags {
+    #[serde(alias = "LANGUAGE")]
+    pub language: Option<String>,
+    #[serde(alias = "TITLE")]
+    pub title: Option<String>,
 }
 
 impl FileCopy {
@@ -193,6 +306,18 @@ pub struct Job {
     #[serde(default)]
     pub cleaning_up: bool,
     pub transfer_phase: Option<String>,
+    pub media: Option<JobMedia>,
+    pub encode_pass: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct JobMedia {
+    pub folder: Option<String>,
+    pub input: Option<String>,
+    pub output: Option<String>,
+    pub kind: Option<String>,
+    pub browse_path: Option<String>,
 }
 
 #[derive(Debug)]
@@ -272,6 +397,45 @@ impl Client {
         .await
     }
 
+    pub async fn movies(&self) -> Result<Catalog> {
+        self.get("movies", &[]).await
+    }
+
+    pub async fn file_info(&self, side: Side, copy: &FileCopy, refresh: bool) -> Result<FileInfo> {
+        let url = self.url("media/info", &[("side", side.wire()), ("path", &copy.path)]);
+        let mut run_probe = refresh;
+        loop {
+            let request = if run_probe {
+                self.http.post(url.clone())
+            } else {
+                self.http.get(url.clone())
+            };
+            let response = request
+                .timeout(Duration::from_secs(22))
+                .send()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+            let info: FileInfo = checked(response)
+                .await?
+                .json()
+                .await
+                .map_err(|e| format!("Invalid file information: {}", e.without_url()))?;
+            if info.revision != copy.revision {
+                return Err(
+                    "File changed. Refresh the project and reopen file information.".into(),
+                );
+            }
+            if run_probe
+                || side == Side::Local
+                || info.probe.is_some()
+                || info.probe_error.is_some()
+            {
+                return Ok(info);
+            }
+            run_probe = true;
+        }
+    }
+
     pub async fn local_only(&self, kind: Kind) -> Result<HashMap<String, MissingCopies>> {
         self.get("library/local-only", &[("kind", kind.wire())])
             .await
@@ -335,6 +499,17 @@ impl Client {
             && let Some(url) = cached
         {
             urls.push(url);
+        }
+        urls
+    }
+
+    pub fn thumb_urls(&self, title: &Title, side: Side) -> Vec<Url> {
+        let mut urls = Vec::new();
+        if let Some(id) = title.imdb() {
+            urls.push(self.url("library/poster", &[("imdb", &id), ("art", "thumb")]));
+        }
+        if let Some(path) = &title.thumb {
+            urls.push(self.url("library/artwork", &[("side", side.wire()), ("path", path)]));
         }
         urls
     }
