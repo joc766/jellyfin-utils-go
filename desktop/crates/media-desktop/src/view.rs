@@ -117,11 +117,21 @@ pub fn app(s: &State, _: &mut Cx<State>) -> El {
     } else if let Some(preview) = &s.preview {
         crate::project::player(preview)
     } else if let Some(project) = &s.project {
-        crate::project::page(s, project)
+        if let Some(info) = &s.inspection {
+            row()
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .gap(14.0)
+                .child(crate::project::page(s, project))
+                .child(crate::project::file_info(s, info))
+        } else {
+            crate::project::page(s, project)
+        }
     } else {
         crate::library::page(s)
     };
-    let base = col()
+    col()
         .w_full()
         .h_full()
         .padding(20.0)
@@ -129,14 +139,7 @@ pub fn app(s: &State, _: &mut Cx<State>) -> El {
         .fill(t.bg)
         .child(toolbar)
         .child(content)
-        .child(muted(connection));
-    if let Some(info) = &s.inspection
-        && s.preview.is_none()
-    {
-        base.child(crate::project::file_info(s, info))
-    } else {
-        base
-    }
+        .child(muted(connection))
 }
 
 fn queue(s: &State) -> El {

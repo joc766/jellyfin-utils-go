@@ -113,6 +113,11 @@ mod tests {
         click(&mut app, "close-file-info");
         assert!(app.state.inspection.is_none());
         assert!(app.state.project.is_some());
+        click(&mut app, "info-local");
+        assert!(app.state.inspection.is_some());
+        click(&mut app, "back-library");
+        assert!(app.state.inspection.is_none());
+        assert!(app.state.project.is_none());
     }
 
     #[test]

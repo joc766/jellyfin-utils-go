@@ -1,5 +1,5 @@
 use media_client::{FileCopy, Side, Stream, Tag, TitleFile, Tree};
-use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, text};
+use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
 
 use crate::library::{image, job_text, search_field, tree_name, version_tabs};
 use crate::player::Preview;
@@ -502,46 +502,37 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
             );
         }
     }
-    el().absolute(0.0, 0.0)
-        .w_full()
+    col()
+        .key("file-info")
+        .role("region")
+        .label("File information")
+        .w(370.0)
         .h_full()
-        .padding(24.0)
-        .center()
-        .fill(Color::BLACK.alpha(0.65))
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(theme().control_track)
         .child(
-            col()
-                .key("file-info")
-                .role("dialog")
-                .label("File information")
-                .modal(true, State::close_inspection)
-                .w(620.0)
-                .h_full()
-                .max_h(690.0)
-                .padding(16.0)
-                .gap(12.0)
-                .radius(12.0)
-                .fill(theme().control_track)
+            row()
+                .items_center()
+                .gap(8.0)
                 .child(
-                    row()
-                        .items_center()
-                        .gap(8.0)
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(4.0)
-                                .child(muted(format!("{} · {}", info.side, tree_name(tree))))
-                                .child(heading(&info.label)),
-                        )
-                        .child(button(
-                            "close-file-info",
-                            "Close",
-                            false,
-                            State::close_inspection,
-                        )),
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(muted(format!("{} · {}", info.side, tree_name(tree))))
+                        .child(heading(&info.label)),
                 )
-                .child(content),
+                .child(button(
+                    "close-file-info",
+                    "Close",
+                    false,
+                    State::close_inspection,
+                )),
         )
+        .child(content)
 }
 
 fn property(label: impl Into<String>, value: impl Into<String>) -> El {
@@ -610,20 +601,26 @@ fn stream_summary(stream: &Stream) -> String {
 }
 
 fn sample_controls(s: &State, info: &Inspection) -> El {
-    let mut controls = row().gap(5.0).items_center().child(muted("Sample:"));
-    for position in [0, 10, 25, 50, 75, 90] {
-        controls = controls.child(button(
-            format!("sample-{position}"),
-            format!("{position}%"),
-            s.position == position,
-            move |s| s.position = position,
-        ));
-    }
     let copy: FileCopy = info.copy.clone();
     let (label, side) = (info.label.clone(), info.side);
-    controls.child(button("play", "Play 12s", false, move |s| {
-        s.start_preview(label.clone(), side, &copy)
-    }))
+    col()
+        .gap(5.0)
+        .child(muted("Sample start"))
+        .child(
+            row()
+                .gap(4.0)
+                .children([0, 10, 25, 50, 75, 90].into_iter().map(|position| {
+                    button(
+                        format!("sample-{position}"),
+                        format!("{position}%"),
+                        s.position == position,
+                        move |s| s.position = position,
+                    )
+                })),
+        )
+        .child(row().child(button("play", "Play 12s", false, move |s| {
+            s.start_preview(label.clone(), side, &copy)
+        })))
 }
 
 pub fn player(preview: &Preview) -> El {
