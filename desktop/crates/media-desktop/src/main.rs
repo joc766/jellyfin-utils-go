@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod icons;
 mod image_cache;
 mod library;
 mod player;
@@ -230,7 +231,7 @@ mod tests {
     #[test]
     fn cancel_requires_a_separate_confirmation() {
         let mut app = demo(true);
-        click(&mut app, "cancel");
+        click(&mut app, "cancel-217");
         assert_eq!(app.state.confirm_cancel, Some(217));
         assert!(!app.state.queue_busy);
         click(&mut app, "keep-job");

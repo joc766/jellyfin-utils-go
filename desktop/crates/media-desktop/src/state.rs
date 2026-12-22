@@ -926,6 +926,9 @@ impl State {
                         if finished {
                             self.refresh_library();
                             self.refresh_jobs();
+                            if self.project.is_some() {
+                                self.refresh_detail();
+                            }
                         }
                     }
                 }
@@ -1011,7 +1014,13 @@ impl State {
         let title = self.shelves[0].titles.value.as_ref().unwrap()[0].clone();
         self.open_project(title, Side::Local);
         self.detail.value = Some(Detail {
-            inventories: Vec::new(),
+            inventories: vec![media_client::Inventory {
+                tree: Tree::Compressed,
+                local_folder: "Example Movie (1976)".into(),
+                remote_folder: "Example Movie (1976)".into(),
+                local_error: None,
+                remote_error: None,
+            }],
             files: vec![TitleFile {
                 id: "compressed/example".into(),
                 name: "Example Movie - CRF 18.mp4".into(),

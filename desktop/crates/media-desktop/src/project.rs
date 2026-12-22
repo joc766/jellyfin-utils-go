@@ -1,11 +1,15 @@
-use media_client::{FileCopy, Side, Stream, Tag, TitleFile, Tree};
+use media_client::{FileCopy, Job, Kind, Side, Stream, Tag, Title, TitleFile, Tree};
 use rune::tok::{self, type_};
 use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
 
+use crate::icons;
 use crate::library::{image, job_text, search_field, tree_name, version_tabs};
 use crate::player::Preview;
-use crate::state::{Inspection, Project, State};
-use crate::view::{body, button, heading, interactive, load_status, muted, size, theme};
+use crate::state::{Inspection, Project, State, job_folder};
+use crate::view::{
+    body, button, glyph, heading, icon_button, icon_text_button, interactive, job_action, job_ring,
+    job_summary, load_status, muted, size, theme,
+};
 
 pub fn page(s: &State, project: &Project) -> El {
     let movie = s.movie(&project.title);
@@ -68,6 +72,17 @@ pub fn page(s: &State, project: &Project) -> El {
         .fill(theme().control_track)
         .child(overview)
         .child(artwork);
+    let active = title_jobs(s, project);
+    let mut scroll = col()
+        .key("project-scroll")
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .scroll(ScrollSpec::default())
+        .child(hero);
+    if !active.is_empty() {
+        scroll = scroll.child(active_jobs_panel(s, &active));
+    }
     col()
         .grow(1.0)
         .min_h(0.0)
@@ -75,30 +90,155 @@ pub fn page(s: &State, project: &Project) -> El {
         .child(
             row()
                 .gap(8.0)
-                .child(button(
+                .child(icon_text_button(
                     "back-library",
-                    "← Back to Library",
+                    "Back to Library",
+                    &icons::ARROW_LEFT,
                     false,
                     State::close_project,
                 ))
                 .child(el().grow(1.0))
-                .child(button(
+                .child(icon_text_button(
                     "recheck-files",
                     "Recheck files",
+                    &icons::REFRESH,
                     false,
                     State::refresh_detail,
                 )),
         )
+        .child(scroll.child(files(s, project)))
+}
+
+fn title_jobs<'a>(s: &'a State, project: &Project) -> Vec<&'a Job> {
+    s.jobs
+        .value
+        .iter()
+        .flat_map(|page| &page.jobs)
+        .filter(|job| !job.finished && job_in_title(job, &project.title))
+        .collect()
+}
+
+fn job_in_title(job: &Job, title: &Title) -> bool {
+    let Some(folder) = job_folder(job) else {
+        return false;
+    };
+    let imdb = media_client::imdb_id(folder);
+    title.folder == folder
+        || title.raw_folder == folder
+        || title.compressed_folder == folder
+        || imdb.is_some_and(|id| title.imdb().as_deref() == Some(id.as_str()))
+}
+
+fn active_jobs_panel(s: &State, jobs: &[&Job]) -> El {
+    col()
+        .w_full()
+        .padding(14.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(theme().control_track)
+        .child(heading(format!("In progress · {}", jobs.len())))
+        .children(jobs.iter().map(|job| active_job_row(s, job)))
+}
+
+fn active_job_row(s: &State, job: &Job) -> El {
+    let file = job
+        .media
+        .as_ref()
+        .and_then(|media| media.output.as_deref().or(media.input.as_deref()))
+        .and_then(|path| path.rsplit('/').next())
+        .filter(|name| !name.is_empty());
+    let mut details = vec![job_summary(job)];
+    if let Some(file) = file {
+        details.push(file.to_owned());
+    }
+    row()
+        .gap(10.0)
+        .items_center()
+        .child(job_ring(s, job, 36.0))
         .child(
             col()
-                .key("project-scroll")
                 .grow(1.0)
-                .min_h(0.0)
-                .gap(12.0)
-                .scroll(ScrollSpec::default())
-                .child(hero)
-                .child(files(s, project)),
+                .min_w(0.0)
+                .gap(3.0)
+                .child(body(format!("{} · #{}", job_action(job), job.id)))
+                .child(muted(details.join(" · "))),
         )
+}
+
+fn file_jobs<'a>(s: &'a State, file: &TitleFile) -> Vec<&'a Job> {
+    let Some(detail) = s.detail.value.as_ref() else {
+        return Vec::new();
+    };
+    let Some(inventory) = detail.inventories.iter().find(|inv| inv.tree == file.tree) else {
+        return Vec::new();
+    };
+    let tree = match file.tree {
+        Tree::Raw => "raw",
+        Tree::Compressed => "compressed",
+    };
+    let kind = match s.kind {
+        Kind::Movie => "movie",
+        Kind::Tv => "tv",
+    };
+    let local_root = format!("{tree}/{kind}/{}", inventory.local_folder);
+    let local_path = format!("{local_root}/{}", file.name);
+    let remote_name = file
+        .remote
+        .as_ref()
+        .map(|copy| {
+            if copy.name.is_empty() {
+                file.name.as_str()
+            } else {
+                copy.name.as_str()
+            }
+        })
+        .unwrap_or(file.name.as_str());
+    let remote_root = format!("{tree}/{kind}/{}", inventory.remote_folder);
+    let remote_path = format!("{remote_root}/{remote_name}");
+    s.jobs
+        .value
+        .iter()
+        .flat_map(|page| &page.jobs)
+        .filter(|job| {
+            !job.finished && job_matches_file(job, file, &local_root, &local_path, &remote_path)
+        })
+        .collect()
+}
+
+fn job_matches_file(
+    job: &Job,
+    file: &TitleFile,
+    local_root: &str,
+    local_path: &str,
+    remote_path: &str,
+) -> bool {
+    let Some(media) = &job.media else {
+        return false;
+    };
+    match media.kind.as_deref() {
+        Some("download") => {
+            media.output.as_deref() == Some(local_path)
+                || media
+                    .input
+                    .as_deref()
+                    .is_some_and(|input| input.ends_with(&format!("/{remote_path}")))
+        }
+        Some("transfer") => {
+            media
+                .output
+                .as_deref()
+                .is_some_and(|output| output.ends_with(&format!("/{remote_path}")))
+                || (media.input.as_deref() == Some(file.name.as_str())
+                    && media.browse_path.as_deref().is_some_and(|path| {
+                        path == local_root || path.starts_with(&format!("{local_root}/"))
+                    }))
+        }
+        _ => {
+            media.input.as_deref() == Some(local_path)
+                || media.output.as_deref() == Some(local_path)
+                || media.output.as_deref() == Some(remote_path)
+        }
+    }
 }
 
 fn files(s: &State, project: &Project) -> El {
@@ -238,6 +378,20 @@ fn file_row(s: &State, file: &TitleFile, local_error: bool, remote_error: bool) 
             row_header = row_header.child(muted("Checking copy…"));
         }
     }
+    let working = file_jobs(s, file);
+    if let Some(job) = working
+        .iter()
+        .find(|job| job.status != "queued")
+        .or_else(|| working.first())
+    {
+        row_header = row_header
+            .child(muted(format!(
+                "{} · {:.0}%",
+                job_action(job),
+                job.percent.clamp(0.0, 100.0)
+            )))
+            .child(job_ring(s, job, 28.0));
+    }
     let mut card = col()
         .key(file.id.clone())
         .w_full()
@@ -276,9 +430,20 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
         .gap(5.0)
         .radius(7.0)
         .fill(theme().bg);
+    let side_icon = if side == Side::Local {
+        &icons::LOCAL
+    } else {
+        &icons::REMOTE
+    };
     let Some(copy) = copy else {
         return panel
-            .child(body(side.to_string()))
+            .child(
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .child(glyph(side_icon, 15.0, theme().text_secondary))
+                    .child(body(side.to_string())),
+            )
             .child(muted(if unavailable {
                 "Unavailable"
             } else {
@@ -330,13 +495,11 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
             row()
                 .items_center()
                 .gap(7.0)
+                .child(glyph(side_icon, 15.0, theme().text_secondary))
                 .child(body(side.to_string()).grow(1.0))
-                .child(
-                    button(info_key, "ⓘ", false, move |s| {
-                        s.inspect(title.clone(), side, copy_target.clone())
-                    })
-                    .label(access),
-                ),
+                .child(icon_button(info_key, access, &icons::INFO, move |s| {
+                    s.inspect(title.clone(), side, copy_target.clone())
+                })),
         )
         .child(muted(if copy.name.is_empty() {
             &file.name
@@ -470,13 +633,14 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
             }
         }
         if !info.details.pending {
-            content = content.child(row().child(button(
+            content = content.child(row().child(icon_text_button(
                 "probe",
                 if info.side == Side::Remote {
                     "Run ffprobe on server"
                 } else {
                     "Run ffprobe"
                 },
+                &icons::ACTIVITY,
                 false,
                 |s| s.reload_active_inspection(true),
             )));
@@ -544,10 +708,10 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
                         .child(muted(format!("{} · {}", info.side, tree_name(tree))))
                         .child(heading(&info.label)),
                 )
-                .child(button(
+                .child(icon_button(
                     "close-file-info",
-                    "Close",
-                    false,
+                    "Close file information",
+                    &icons::CLOSE,
                     State::close_active_inspection,
                 )),
         )
@@ -598,7 +762,7 @@ fn inspection_tab(s: &State, tab: &Inspection, width: f32) -> El {
                 .center()
                 .radius(5.0)
                 .on_press(move |s: &mut State| s.close_inspection(&close_key))
-                .child(muted("×")),
+                .child(glyph(&icons::CLOSE, 12.0, theme().text_secondary)),
         ))
 }
 
@@ -692,9 +856,13 @@ fn sample_controls(s: &State, info: &Inspection) -> El {
                     )
                 })),
         )
-        .child(row().child(button("play", "Play 12s", false, move |s| {
-            s.start_preview(label.clone(), side, &copy)
-        })))
+        .child(row().child(icon_text_button(
+            "play",
+            "Play 12s",
+            &icons::PLAY,
+            false,
+            move |s| s.start_preview(label.clone(), side, &copy),
+        )))
 }
 
 pub fn player(preview: &Preview) -> El {
@@ -703,7 +871,12 @@ pub fn player(preview: &Preview) -> El {
         .items_center()
         .child(heading(&preview.title).grow(1.0));
     if let Some(action) = preview.playback_action() {
-        controls = controls.child(button("pause-preview", action, false, |s| {
+        let icon = if action == "Pause" {
+            &icons::PAUSE
+        } else {
+            &icons::PLAY
+        };
+        controls = controls.child(icon_button("pause-preview", action, icon, |s| {
             if let Some(preview) = &mut s.preview {
                 preview.toggle_pause();
             }
@@ -713,11 +886,12 @@ pub fn player(preview: &Preview) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(9.0)
-        .child(
-            controls.child(button("close-preview", "Close preview", false, |s| {
-                s.preview = None
-            })),
-        )
+        .child(controls.child(icon_button(
+            "close-preview",
+            "Close preview",
+            &icons::CLOSE,
+            |s| s.preview = None,
+        )))
         .child(
             el().key("video")
                 .grow(1.0)
@@ -727,4 +901,108 @@ pub fn player(preview: &Preview) -> El {
                 .video(&preview.player, SurfaceFit::Fit),
         )
         .child(muted(format!("{} · {}", preview.side, preview.status())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(kind: Option<&str>, input: &str, output: &str, browse: Option<&str>) -> Job {
+        Job {
+            id: 1,
+            label: "Job".into(),
+            status: "running".into(),
+            finished: false,
+            percent: 25.0,
+            error: None,
+            elapsed_seconds: 10.0,
+            remaining_seconds: Some(70.0),
+            speed: Some("1.5".into()),
+            transfer_bytes_per_second: None,
+            can_pause: false,
+            cleaning_up: false,
+            transfer_phase: None,
+            media: Some(media_client::JobMedia {
+                folder: Some("Film (2020) [imdbid-tt1234567]".into()),
+                input: Some(input.into()),
+                output: Some(output.into()),
+                kind: kind.map(str::to_owned),
+                browse_path: browse.map(str::to_owned),
+            }),
+            encode_pass: None,
+        }
+    }
+
+    fn file(name: &str, tree: Tree) -> TitleFile {
+        TitleFile {
+            id: name.into(),
+            tree,
+            name: name.into(),
+            local: None,
+            remote: None,
+            source: None,
+            check: None,
+        }
+    }
+
+    #[test]
+    fn matches_transfer_vmaf_and_encode_jobs_to_title_files() {
+        let folder = "Film (2020) [imdbid-tt1234567]";
+        let raw = format!("raw/movie/{folder}/Film.mkv");
+        let compressed = format!("compressed/movie/{folder}/Film.mp4");
+        let local_root = format!("compressed/movie/{folder}");
+        let remote = format!("host:/jellyfin/{compressed}");
+        let compressed_file = file("Film.mp4", Tree::Compressed);
+        let raw_file = file("Film.mkv", Tree::Raw);
+
+        assert!(job_matches_file(
+            &job(None, &raw, &compressed, None),
+            &compressed_file,
+            &local_root,
+            &compressed,
+            &compressed
+        ));
+        assert!(job_matches_file(
+            &job(Some("vmaf"), "", &compressed, None),
+            &compressed_file,
+            &local_root,
+            &compressed,
+            &compressed
+        ));
+        assert!(job_matches_file(
+            &job(Some("transfer"), "Film.mp4", &remote, Some(&local_root)),
+            &compressed_file,
+            &local_root,
+            &compressed,
+            &compressed
+        ));
+        assert!(job_matches_file(
+            &job(Some("download"), "", &compressed, None),
+            &compressed_file,
+            &local_root,
+            &compressed,
+            &compressed
+        ));
+        assert!(job_matches_file(
+            &job(Some("download"), &remote, "", None),
+            &compressed_file,
+            &local_root,
+            &compressed,
+            &compressed
+        ));
+        assert!(job_matches_file(
+            &job(None, &raw, &compressed, None),
+            &raw_file,
+            &format!("raw/movie/{folder}"),
+            &raw,
+            &raw
+        ));
+        assert!(!job_matches_file(
+            &job(Some("vmaf"), "", &compressed, None),
+            &raw_file,
+            &format!("raw/movie/{folder}"),
+            &raw,
+            &raw
+        ));
+    }
 }

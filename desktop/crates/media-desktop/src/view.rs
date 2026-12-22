@@ -1,9 +1,15 @@
 use std::sync::Arc;
 
+use std::f32::consts::{FRAC_PI_2, TAU};
+
 use media_client::{Job, JobAction, Kind};
 use rune::tok::{self, Theme, type_};
-use rune::{Color, Cursor, Cx, El, ScrollSpec, SurfaceFit, col, el, row, text};
+use rune::{
+    Color, Cursor, Cx, El, Icon, LineCap, Path, ScrollSpec, Shape, SurfaceFit, canvas, col, el,
+    row, text,
+};
 
+use crate::icons;
 use crate::library::job_text;
 use crate::state::{Load, State, job_folder};
 
@@ -47,6 +53,32 @@ pub fn interactive(el: El) -> El {
         .cursor(Cursor::Pointer)
 }
 
+pub fn glyph(icon: &'static Icon, size: f32, color: Color) -> El {
+    rune::icon(icon, size).color(color)
+}
+
+fn button_box(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    selected: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    let t = theme();
+    el().key(key.into())
+        .role("button")
+        .label(label.into())
+        .focusable(true)
+        .h(32.0)
+        .radius(7.0)
+        .items_center()
+        .fill(if selected {
+            tok::accent(0, true).alpha(0.30)
+        } else {
+            t.control_track
+        })
+        .on_press(action)
+}
+
 pub fn button(
     key: impl Into<String>,
     label: impl Into<String>,
@@ -54,22 +86,40 @@ pub fn button(
     action: impl Fn(&mut State) + 'static,
 ) -> El {
     let label = label.into();
-    let t = theme();
     interactive(
-        el().key(key.into())
-            .role("button")
-            .label(label.clone())
-            .focusable(true)
+        button_box(key, label.clone(), selected, action)
             .px(10.0)
-            .h(32.0)
-            .radius(7.0)
-            .items_center()
-            .fill(if selected {
-                tok::accent(0, true).alpha(0.30)
-            } else {
-                t.control_track
-            })
-            .on_press(action)
+            .child(body(label)),
+    )
+}
+
+pub fn icon_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    icon: &'static Icon,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    interactive(
+        button_box(key, label, false, action)
+            .size(32.0, 32.0)
+            .center()
+            .child(glyph(icon, 16.0, theme().text)),
+    )
+}
+
+pub fn icon_text_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    icon: &'static Icon,
+    selected: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    let label = label.into();
+    interactive(
+        button_box(key, label.clone(), selected, action)
+            .px(10.0)
+            .gap(6.0)
+            .child(glyph(icon, 15.0, theme().text))
             .child(body(label)),
     )
 }
@@ -99,15 +149,22 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
         .gap(8.0)
         .items_center()
         .child(heading("Media Manager").grow(1.0))
-        .child(button("library", "Library", !s.queue_open, |s| {
-            if !s.queue_open {
-                s.close_project();
-            }
-            s.queue_open = false;
-        }))
-        .child(button(
+        .child(icon_text_button(
+            "library",
+            "Library",
+            &icons::LIBRARY,
+            !s.queue_open,
+            |s| {
+                if !s.queue_open {
+                    s.close_project();
+                }
+                s.queue_open = false;
+            },
+        ))
+        .child(icon_text_button(
             "queue",
             format!("Queue · {active}"),
+            &icons::QUEUE,
             s.queue_open,
             |s| s.open_queue(),
         ))
@@ -263,38 +320,53 @@ fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirmi
     }
     let mut controls = row().gap(6.0);
     if let Some(i) = waiting.iter().position(|&queued| queued == id) {
-        for (other, key, label) in [
-            (i.checked_sub(1), "up", "Move up"),
+        for (other, key, label, icon) in [
+            (i.checked_sub(1), "up", "Move job up", &icons::ARROW_UP),
             (
                 Some(i + 1).filter(|&next| next < waiting.len()),
                 "down",
-                "Move down",
+                "Move job down",
+                &icons::ARROW_DOWN,
             ),
         ] {
             if let Some(other) = other {
                 let waiting = waiting.clone();
-                controls = controls.child(button(key, label, false, move |s| {
-                    let before = waiting.to_vec();
-                    let mut after = before.clone();
-                    after.swap(i, other);
-                    s.queue_action(JobAction::Reorder { before, after });
-                }));
+                controls = controls.child(icon_button(
+                    format!("{key}-{id}"),
+                    format!("{label} #{id}"),
+                    icon,
+                    move |s| {
+                        let before = waiting.to_vec();
+                        let mut after = before.clone();
+                        after.swap(i, other);
+                        s.queue_action(JobAction::Reorder { before, after });
+                    },
+                ));
             }
         }
     }
     if job.status == "paused" {
-        controls = controls.child(button("resume", "Resume", false, move |s| {
-            s.queue_action(JobAction::Resume(id))
-        }));
+        controls = controls.child(icon_button(
+            format!("resume-{id}"),
+            format!("Resume job #{id}"),
+            &icons::PLAY,
+            move |s| s.queue_action(JobAction::Resume(id)),
+        ));
     } else if job.can_pause && interruptible {
-        controls = controls.child(button("pause", "Pause", false, move |s| {
-            s.queue_action(JobAction::Pause(id))
-        }));
+        controls = controls.child(icon_button(
+            format!("pause-{id}"),
+            format!("Pause job #{id}"),
+            &icons::PAUSE,
+            move |s| s.queue_action(JobAction::Pause(id)),
+        ));
     }
     if interruptible {
-        controls = controls.child(button("cancel", "Cancel…", false, move |s| {
-            s.confirm_cancel = Some(id)
-        }));
+        controls = controls.child(icon_button(
+            format!("cancel-{id}"),
+            format!("Cancel job #{id}"),
+            &icons::CLOSE,
+            move |s| s.confirm_cancel = Some(id),
+        ));
     }
     card = card.child(controls);
     card
@@ -303,19 +375,8 @@ fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirmi
 fn job_row(s: &State, job: &Job) -> El {
     let percent = job.percent.clamp(0.0, 100.0);
     let title = s.job_title(job);
-    let action = job.label.split(" · ").next().unwrap_or("Job");
-    let mut details = vec![job_text(job)];
-    if !job.finished
-        && let Some(seconds) = job.remaining_seconds.filter(|seconds| *seconds > 0.0)
-    {
-        details.push(format!("{} remaining", duration_text(seconds)));
-    } else if job.finished && job.elapsed_seconds > 0.0 {
-        details.push(format!("{} elapsed", duration_text(job.elapsed_seconds)));
-    }
-    if let Some(speed) = speed_text(job) {
-        details.push(format!("Speed {speed}"));
-    }
-    let summary = details.join(" · ");
+    let action = job_action(job);
+    let summary = job_summary(job);
     let kind = s.job_kind(job);
     let poster = job_folder(job).and_then(|folder| s.queue_posters.get(folder));
     let poster_el = el()
@@ -393,7 +454,31 @@ fn job_row(s: &State, job: &Job) -> El {
     card
 }
 
-fn duration_text(seconds: f64) -> String {
+pub fn job_action(job: &Job) -> String {
+    match job.media.as_ref().and_then(|media| media.kind.as_deref()) {
+        Some("download") => "Download from Jellyfin".into(),
+        Some("transfer") => "Upload to Jellyfin".into(),
+        Some("vmaf") => "VMAF test".into(),
+        _ => job.label.split(" · ").next().unwrap_or("Job").to_owned(),
+    }
+}
+
+pub fn job_summary(job: &Job) -> String {
+    let mut details = vec![job_text(job)];
+    if !job.finished
+        && let Some(seconds) = job.remaining_seconds.filter(|seconds| *seconds > 0.0)
+    {
+        details.push(format!("{} remaining", duration_text(seconds)));
+    } else if job.finished && job.elapsed_seconds > 0.0 {
+        details.push(format!("{} elapsed", duration_text(job.elapsed_seconds)));
+    }
+    if let Some(speed) = speed_text(job) {
+        details.push(format!("Speed {speed}"));
+    }
+    details.join(" · ")
+}
+
+pub fn duration_text(seconds: f64) -> String {
     let total = seconds.max(0.0).round() as u64;
     let hours = total / 3600;
     let minutes = total / 60 % 60;
@@ -407,7 +492,7 @@ fn duration_text(seconds: f64) -> String {
     }
 }
 
-fn speed_text(job: &Job) -> Option<String> {
+pub fn speed_text(job: &Job) -> Option<String> {
     if let Some(rate) = job
         .transfer_bytes_per_second
         .filter(|rate| rate.is_finite() && *rate > 0.0)
@@ -423,6 +508,96 @@ fn speed_text(job: &Job) -> Option<String> {
     } else {
         Some(format!("{speed}×"))
     }
+}
+
+fn job_type_icon(job: &Job) -> &'static Icon {
+    match job.media.as_ref().and_then(|media| media.kind.as_deref()) {
+        Some("download") => &icons::DOWNLOAD,
+        Some("transfer") => &icons::UPLOAD,
+        Some("vmaf") => &icons::ACTIVITY,
+        _ if job
+            .media
+            .as_ref()
+            .and_then(|media| media.input.as_deref())
+            .is_some() =>
+        {
+            &icons::FILM
+        }
+        _ => &icons::DISC,
+    }
+}
+
+pub fn job_ring(_s: &State, job: &Job, size: f32) -> El {
+    let percent = job.percent.clamp(0.0, 100.0);
+    let paused = job.status == "paused";
+    let color = if paused {
+        rune::oklch(0.78, 0.12, 75.0)
+    } else {
+        tok::accent(0, true)
+    };
+    let center = size / 2.0;
+    let radius = (size / 2.0 - 2.5).max(1.0);
+    let width = (size * 0.11).clamp(2.0, 3.5);
+    let track_arc = Path::arc([center, center], radius, 0.0, TAU);
+    let track =
+        Shape::new().stroke_path(&track_arc, width, LineCap::Round, Color::WHITE.alpha(0.12));
+    let mut ring = el()
+        .size(size, size)
+        .role("progressbar")
+        .label(format!("{} · {:.0}%", job_action(job), percent))
+        .range_value(percent, 0.0, 100.0)
+        .child(canvas(track).size(size, size).absolute(0.0, 0.0));
+    if percent > 0.0 {
+        let arc = Path::arc(
+            [center, center],
+            radius,
+            -FRAC_PI_2,
+            -FRAC_PI_2 + TAU * (percent as f32 / 100.0).min(1.0),
+        );
+        let fill = Shape::new().stroke_path(&arc, width, LineCap::Round, color);
+        ring = ring.child(canvas(fill).size(size, size).absolute(0.0, 0.0));
+    }
+    let inner_size = (size - 9.0).max(16.0);
+    let inner = if job.can_pause
+        && !job.cleaning_up
+        && matches!(job.status.as_str(), "running" | "queued" | "paused")
+    {
+        let id = job.id;
+        let (icon, label) = if paused {
+            (&icons::PLAY, "Resume job")
+        } else {
+            (&icons::PAUSE, "Pause job")
+        };
+        interactive(
+            el().role("button")
+                .label(format!("{label} #{id}"))
+                .focusable(true)
+                .size(inner_size, inner_size)
+                .center()
+                .radius(inner_size / 2.0)
+                .fill(theme().bg)
+                .on_press(move |s: &mut State| {
+                    if paused {
+                        s.queue_action(JobAction::Resume(id));
+                    } else {
+                        s.queue_action(JobAction::Pause(id));
+                    }
+                })
+                .child(glyph(icon, inner_size * 0.55, color)),
+        )
+    } else {
+        el().size(inner_size, inner_size).center().child(glyph(
+            job_type_icon(job),
+            inner_size * 0.52,
+            theme().text_secondary,
+        ))
+    };
+    ring.child(
+        el().size(size, size)
+            .absolute(0.0, 0.0)
+            .center()
+            .child(inner),
+    )
 }
 
 #[cfg(test)]

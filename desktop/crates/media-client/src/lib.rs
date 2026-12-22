@@ -173,6 +173,10 @@ pub struct Detail {
 #[serde(rename_all = "camelCase")]
 pub struct Inventory {
     pub tree: Tree,
+    #[serde(default)]
+    pub local_folder: String,
+    #[serde(default)]
+    pub remote_folder: String,
     pub local_error: Option<String>,
     pub remote_error: Option<String>,
 }

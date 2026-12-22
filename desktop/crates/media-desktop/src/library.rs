@@ -6,8 +6,12 @@ use rune::{
     Align, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, col, el, row, text_input,
 };
 
+use crate::icons;
 use crate::state::State;
-use crate::view::{button, heading, interactive, load_status, muted, size, theme};
+use crate::view::{
+    button, glyph, heading, icon_button, icon_text_button, interactive, load_status, muted, size,
+    theme,
+};
 
 const CARD_ROW: f32 = 114.0;
 const SHELF_HEADER: f32 = 56.0;
@@ -37,28 +41,37 @@ pub fn page(s: &State) -> El {
     let controls = row()
         .gap(8.0)
         .items_center()
-        .child(button("movies", "Movies", s.kind == Kind::Movie, |s| {
-            s.browse(Kind::Movie)
-        }))
-        .child(button("tv", "TV shows", s.kind == Kind::Tv, |s| {
-            s.browse(Kind::Tv)
-        }))
+        .child(icon_text_button(
+            "movies",
+            "Movies",
+            &icons::FILM,
+            s.kind == Kind::Movie,
+            |s| s.browse(Kind::Movie),
+        ))
+        .child(icon_text_button(
+            "tv",
+            "TV shows",
+            &icons::TV,
+            s.kind == Kind::Tv,
+            |s| s.browse(Kind::Tv),
+        ))
         .child(
             search_field("library-search", "Search local and remote titles", &s.query)
                 .on_edit(|s: &mut State| &mut s.query)
                 .w(260.0),
         )
         .child(el().grow(1.0))
-        .child(button(
+        .child(icon_text_button(
             "local-only",
             "Local only",
+            &icons::LOCAL,
             s.local_only,
             State::toggle_local_only,
         ))
-        .child(button(
+        .child(icon_button(
             "refresh-library",
-            "Refresh",
-            false,
+            "Refresh library",
+            &icons::REFRESH,
             State::reload_library,
         ));
 
@@ -173,6 +186,15 @@ fn shelf_heading(s: &State, side: Side, count: usize) -> El {
             row()
                 .items_center()
                 .gap(8.0)
+                .child(glyph(
+                    if side == Side::Local {
+                        &icons::LOCAL
+                    } else {
+                        &icons::REMOTE
+                    },
+                    17.0,
+                    theme().text,
+                ))
                 .child(heading(label))
                 .child(muted(count.to_string()).grow(1.0))
                 .child(muted(location)),
