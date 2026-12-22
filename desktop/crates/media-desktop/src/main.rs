@@ -214,7 +214,11 @@ mod tests {
     #[test]
     fn queue_title_opens_its_project() {
         let mut app = demo(true);
+        let (x, y) = app.find("job-title-217").unwrap();
+        app.pointer_move(x, y);
+        assert_eq!(app.cursor(), rune::Cursor::Pointer);
         click(&mut app, "job-title-217");
+        assert!(!app.state.queue_open);
         let project = app
             .state
             .project

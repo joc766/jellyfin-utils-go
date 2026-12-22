@@ -5,7 +5,7 @@ use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
 use crate::library::{image, job_text, search_field, tree_name, version_tabs};
 use crate::player::Preview;
 use crate::state::{Inspection, Project, State};
-use crate::view::{body, button, heading, load_status, muted, size, theme};
+use crate::view::{body, button, heading, interactive, load_status, muted, size, theme};
 
 pub fn page(s: &State, project: &Project) -> El {
     let movie = s.movie(&project.title);
@@ -575,7 +575,7 @@ fn inspection_tab(s: &State, tab: &Inspection, width: f32) -> El {
         } else {
             theme().bg
         })
-        .child(
+        .child(interactive(
             el().key(tab_id)
                 .role("tab")
                 .label(label.clone())
@@ -588,8 +588,8 @@ fn inspection_tab(s: &State, tab: &Inspection, width: f32) -> El {
                 .items_center()
                 .on_press(move |s: &mut State| s.select_inspection(key.clone()))
                 .child(body(label)),
-        )
-        .child(
+        ))
+        .child(interactive(
             el().key(close_id)
                 .role("button")
                 .label(format!("Close {side} · {}", tab.label))
@@ -599,7 +599,7 @@ fn inspection_tab(s: &State, tab: &Inspection, width: f32) -> El {
                 .radius(5.0)
                 .on_press(move |s: &mut State| s.close_inspection(&close_key))
                 .child(muted("×")),
-        )
+        ))
 }
 
 fn property(label: impl Into<String>, value: impl Into<String>) -> El {

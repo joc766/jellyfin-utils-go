@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use media_client::{Job, JobAction, Kind};
 use rune::tok::{self, Theme, type_};
-use rune::{Cx, El, ScrollSpec, SurfaceFit, col, el, row, text};
+use rune::{Color, Cursor, Cx, El, ScrollSpec, SurfaceFit, col, el, row, text};
 
 use crate::library::job_text;
 use crate::state::{Load, State, job_folder};
@@ -41,6 +41,12 @@ pub fn size(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
+pub fn interactive(el: El) -> El {
+    el.hover(Color::WHITE.alpha(0.06))
+        .press(Color::WHITE.alpha(0.10))
+        .cursor(Cursor::Pointer)
+}
+
 pub fn button(
     key: impl Into<String>,
     label: impl Into<String>,
@@ -49,21 +55,23 @@ pub fn button(
 ) -> El {
     let label = label.into();
     let t = theme();
-    el().key(key.into())
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .px(10.0)
-        .h(32.0)
-        .radius(7.0)
-        .items_center()
-        .fill(if selected {
-            tok::accent(0, true).alpha(0.30)
-        } else {
-            t.control_track
-        })
-        .on_press(action)
-        .child(body(label))
+    interactive(
+        el().key(key.into())
+            .role("button")
+            .label(label.clone())
+            .focusable(true)
+            .px(10.0)
+            .h(32.0)
+            .radius(7.0)
+            .items_center()
+            .fill(if selected {
+                tok::accent(0, true).alpha(0.30)
+            } else {
+                t.control_track
+            })
+            .on_press(action)
+            .child(body(label)),
+    )
 }
 
 pub fn load_status<T>(state: &Load<T>, label: &str) -> Option<El> {
@@ -81,7 +89,8 @@ pub fn load_status<T>(state: &Load<T>, label: &str) -> Option<El> {
     None
 }
 
-pub fn app(s: &State, _: &mut Cx<State>) -> El {
+pub fn app(s: &State, cx: &mut Cx<State>) -> El {
+    cx.press_cursor(Cursor::Pointer);
     let t = theme();
     let active = s.jobs.value.as_ref().map_or(0, |page| {
         page.jobs.iter().filter(|job| !job.finished).count()
@@ -322,24 +331,24 @@ fn job_row(s: &State, job: &Job) -> El {
             .child(muted(if kind == Kind::Tv { "TV" } else { "Film" }))
     };
     let title_el = if let Some((target_title, side, target_kind)) = s.job_target(job) {
-        el().key(format!("job-title-{}", job.id))
-            .role("button")
-            .label(format!("Open {title}"))
-            .focusable(true)
-            .min_w(0.0)
-            .items_center()
-            .on_press(move |s: &mut State| {
-                if s.kind != target_kind {
-                    s.browse(target_kind);
-                }
-                s.open_project(target_title.clone(), side);
-            })
-            .child(
-                text(title.clone())
-                    .font(type_::BODY)
-                    .color(tok::accent(0, true))
-                    .truncate(),
-            )
+        interactive(
+            el().key(format!("job-title-{}", job.id))
+                .role("button")
+                .label(format!("Open {title}"))
+                .focusable(true)
+                .min_w(0.0)
+                .items_center()
+                .radius(4.0)
+                .on_press(move |s: &mut State| {
+                    s.open_job_title(target_title.clone(), side, target_kind);
+                })
+                .child(
+                    text(title.clone())
+                        .font(type_::BODY)
+                        .color(tok::accent(0, true))
+                        .truncate(),
+                ),
+        )
     } else {
         body(title.clone())
     };

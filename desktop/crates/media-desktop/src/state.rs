@@ -736,6 +736,14 @@ impl State {
         self.load_queue_posters();
     }
 
+    pub fn open_job_title(&mut self, title: Title, side: Side, kind: Kind) {
+        self.queue_open = false;
+        if self.kind != kind {
+            self.browse(kind);
+        }
+        self.open_project(title, side);
+    }
+
     pub fn refresh_jobs(&mut self) {
         if self.jobs.pending || self.queue_busy {
             return;

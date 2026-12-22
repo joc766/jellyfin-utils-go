@@ -7,7 +7,7 @@ use rune::{
 };
 
 use crate::state::State;
-use crate::view::{button, heading, load_status, muted, size, theme};
+use crate::view::{button, heading, interactive, load_status, muted, size, theme};
 
 const CARD_ROW: f32 = 114.0;
 const SHELF_HEADER: f32 = 56.0;
@@ -253,21 +253,23 @@ fn card(s: &State, side: Side, title: &Title) -> El {
     }
     let poster = s.shelf(side).posters.get(&title.folder);
     let open = title.clone();
-    row()
-        .key(format!("title-{side}-{}", title.folder))
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(10.0)
-        .items_center()
-        .gap(12.0)
-        .radius(11.0)
-        .fill(theme().control_track)
-        .role("button")
-        .label(format!("{label} · {side} · {version}"))
-        .focusable(true)
-        .on_press(move |s: &mut State| s.open_project(open.clone(), side))
-        .child(image(poster, (55.0, 82.0), "Poster"))
-        .child(labels)
+    interactive(
+        row()
+            .key(format!("title-{side}-{}", title.folder))
+            .grow(1.0)
+            .min_w(0.0)
+            .padding(10.0)
+            .items_center()
+            .gap(12.0)
+            .radius(11.0)
+            .fill(theme().control_track)
+            .role("button")
+            .label(format!("{label} · {side} · {version}"))
+            .focusable(true)
+            .on_press(move |s: &mut State| s.open_project(open.clone(), side))
+            .child(image(poster, (55.0, 82.0), "Poster"))
+            .child(labels),
+    )
 }
 
 pub fn job_text(job: &Job) -> String {
