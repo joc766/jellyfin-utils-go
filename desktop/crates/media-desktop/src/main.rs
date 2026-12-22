@@ -212,6 +212,18 @@ mod tests {
     }
 
     #[test]
+    fn queue_title_opens_its_project() {
+        let mut app = demo(true);
+        click(&mut app, "job-title-217");
+        let project = app
+            .state
+            .project
+            .as_ref()
+            .expect("project opened from queue");
+        assert_eq!(project.title.folder, "Example Movie (1976)");
+    }
+
+    #[test]
     fn cancel_requires_a_separate_confirmation() {
         let mut app = demo(true);
         click(&mut app, "cancel");

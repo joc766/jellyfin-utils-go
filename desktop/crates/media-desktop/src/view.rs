@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use media_client::{Job, JobAction};
+use media_client::{Job, JobAction, Kind};
 use rune::tok::{self, Theme, type_};
-use rune::{Cx, El, ScrollSpec, col, el, row, text};
+use rune::{Cx, El, ScrollSpec, SurfaceFit, col, el, row, text};
 
-use crate::state::{Load, State};
+use crate::library::job_text;
+use crate::state::{Load, State, job_folder};
 
 pub fn theme() -> Theme {
     tok::theme(true)
@@ -99,11 +100,7 @@ pub fn app(s: &State, _: &mut Cx<State>) -> El {
             "queue",
             format!("Queue · {active}"),
             s.queue_open,
-            |s| {
-                s.queue_open = true;
-                s.close_inspections();
-                s.refresh_jobs();
-            },
+            |s| s.open_queue(),
         ))
         .child(button("open-web", "Open web app", false, |s| s.open_web()));
     let connection = match (&s.connection_error, &s.jobs.error, &s.jobs.value) {
@@ -185,7 +182,7 @@ fn queue(s: &State) -> El {
             if page.jobs.is_empty() {
                 list = list.child(muted("No job history"));
             }
-            list = list.children(page.jobs.iter().map(job_row));
+            list = list.children(page.jobs.iter().map(|job| job_row(s, job)));
             if let Some(before) = page.next_before_id {
                 pane = pane.child(button("older", "Older jobs", false, move |s| {
                     s.load_history(Some(before))
@@ -214,7 +211,7 @@ fn queue(s: &State) -> El {
                     .peekable();
                 if group.peek().is_some() {
                     list = list.child(body(heading)).children(group.map(|job| {
-                        queue_row(job, &waiting, enabled, s.confirm_cancel == Some(job.id))
+                        queue_row(s, job, &waiting, enabled, s.confirm_cancel == Some(job.id))
                     }));
                 }
             }
@@ -226,8 +223,8 @@ fn queue(s: &State) -> El {
     pane.child(list)
 }
 
-fn queue_row(job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirming: bool) -> El {
-    let mut card = job_row(job);
+fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirming: bool) -> El {
+    let mut card = job_row(s, job);
     if !enabled || job.cleaning_up || matches!(job.status.as_str(), "pausing" | "cancelling") {
         return card;
     }
@@ -294,23 +291,80 @@ fn queue_row(job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirming: bool) -
     card
 }
 
-fn job_row(job: &Job) -> El {
+fn job_row(s: &State, job: &Job) -> El {
     let percent = job.percent.clamp(0.0, 100.0);
-    let mut summary = format!("{} · {percent:.1}%", job.status);
-    if let Some(seconds) = job.remaining_seconds.filter(|s| *s > 0.0) {
-        summary.push_str(&format!(" · {:.0}s remaining", seconds));
+    let title = s.job_title(job);
+    let action = job.label.split(" · ").next().unwrap_or("Job");
+    let mut details = vec![job_text(job)];
+    if !job.finished
+        && let Some(seconds) = job.remaining_seconds.filter(|seconds| *seconds > 0.0)
+    {
+        details.push(format!("{} remaining", duration_text(seconds)));
+    } else if job.finished && job.elapsed_seconds > 0.0 {
+        details.push(format!("{} elapsed", duration_text(job.elapsed_seconds)));
     }
-    if let Some(rate) = job.transfer_bytes_per_second.filter(|r| *r > 0.0) {
-        summary.push_str(&format!(" · {:.1} MB/s", rate / 1e6));
+    if let Some(speed) = speed_text(job) {
+        details.push(format!("Speed {speed}"));
     }
+    let summary = details.join(" · ");
+    let kind = s.job_kind(job);
+    let poster = job_folder(job).and_then(|folder| s.queue_posters.get(folder));
+    let poster_el = el()
+        .size(46.0, 69.0)
+        .radius(6.0)
+        .fill(theme().bg)
+        .a11y_hidden();
+    let poster_el = if let Some(poster) = poster {
+        poster_el.pixels_fit(poster, SurfaceFit::Fit)
+    } else {
+        poster_el
+            .center()
+            .child(muted(if kind == Kind::Tv { "TV" } else { "Film" }))
+    };
+    let title_el = if let Some((target_title, side, target_kind)) = s.job_target(job) {
+        el().key(format!("job-title-{}", job.id))
+            .role("button")
+            .label(format!("Open {title}"))
+            .focusable(true)
+            .min_w(0.0)
+            .items_center()
+            .on_press(move |s: &mut State| {
+                if s.kind != target_kind {
+                    s.browse(target_kind);
+                }
+                s.open_project(target_title.clone(), side);
+            })
+            .child(
+                text(title.clone())
+                    .font(type_::BODY)
+                    .color(tok::accent(0, true))
+                    .truncate(),
+            )
+    } else {
+        body(title.clone())
+    };
     let mut card = col()
         .key(format!("job-{}", job.id))
-        .gap(4.0)
+        .gap(6.0)
         .padding(9.0)
         .radius(7.0)
         .fill(theme().control_track)
-        .child(body(&job.label))
-        .child(muted(summary));
+        .child(
+            row()
+                .gap(10.0)
+                .items_center()
+                .min_w(0.0)
+                .child(poster_el)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(title_el)
+                        .child(muted(format!("{action} · #{}", job.id)))
+                        .child(muted(summary)),
+                ),
+        );
     if !job.finished && percent > 0.0 {
         card = card.child(
             row()
@@ -330,4 +384,48 @@ fn job_row(job: &Job) -> El {
         card = card.child(body(error));
     }
     card
+}
+
+fn duration_text(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let hours = total / 3600;
+    let minutes = total / 60 % 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m {secs}s")
+    } else if minutes > 0 {
+        format!("{minutes}m {secs}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn speed_text(job: &Job) -> Option<String> {
+    if let Some(rate) = job
+        .transfer_bytes_per_second
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+    {
+        return Some(format!("{:.1} MB/s", rate / 1e6));
+    }
+    let speed = job.speed.as_deref()?.trim();
+    if speed.is_empty() {
+        return None;
+    }
+    if speed.ends_with('×') || speed.ends_with('x') {
+        Some(speed.to_owned())
+    } else {
+        Some(format!("{speed}×"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remaining_time_uses_units_as_needed() {
+        assert_eq!(duration_text(9.0), "9s");
+        assert_eq!(duration_text(65.0), "1m 5s");
+        assert_eq!(duration_text(3725.0), "1h 2m 5s");
+    }
 }

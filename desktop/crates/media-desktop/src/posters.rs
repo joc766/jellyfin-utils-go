@@ -43,6 +43,22 @@ impl Posters {
         cache: ImageCache,
         publish: impl Fn(u64, String, Option<Pixels>) + Send + 'static,
     ) {
+        let entries = titles
+            .iter()
+            .filter(|title| !title.artwork_only)
+            .map(|title| (title.folder.clone(), client.poster_urls(title, side)))
+            .collect();
+        self.load_entries(runtime, client, entries, cache, publish);
+    }
+
+    pub fn load_entries(
+        &mut self,
+        runtime: &tokio::runtime::Runtime,
+        client: Client,
+        entries: Vec<(String, Vec<Url>)>,
+        cache: ImageCache,
+        publish: impl Fn(u64, String, Option<Pixels>) + Send + 'static,
+    ) {
         if self
             .request
             .as_ref()
@@ -51,18 +67,14 @@ impl Posters {
             return;
         }
         self.images
-            .retain(|folder, _| titles.iter().any(|title| &title.folder == folder));
-        let mut waiting = titles
-            .iter()
-            .filter(|t| !t.artwork_only && !self.images.contains_key(&t.folder))
-            .filter_map(|title| {
-                let urls = client.poster_urls(title, side);
-                (!urls.is_empty()).then(|| (title.folder.clone(), urls))
-            })
-            .collect::<Vec<_>>()
-            .into_iter();
+            .retain(|folder, _| entries.iter().any(|(key, _)| key == folder));
+        let waiting: Vec<_> = entries
+            .into_iter()
+            .filter(|(folder, urls)| !urls.is_empty() && !self.images.contains_key(folder))
+            .collect();
         let generation = self.generation;
         self.request = Some(runtime.spawn(async move {
+            let mut waiting = waiting.into_iter();
             let mut downloads = JoinSet::new();
             loop {
                 while downloads.len() < CONCURRENT_DOWNLOADS {

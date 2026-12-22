@@ -26,6 +26,19 @@ fn media_url_preserves_server_path_and_revision() {
     assert!(Client::new("http://localhost/#library").is_err());
 }
 
+#[test]
+fn job_posts_fall_back_to_the_cached_title_poster() {
+    let client = Client::new("http://server:8080").unwrap();
+    let title = media_client::Title {
+        folder: "A Film (2020) [imdbid-tt1234567]".into(),
+        ..Default::default()
+    };
+    let urls = client.job_poster_urls(&title, None, &title.folder);
+    assert_eq!(urls.len(), 1);
+    assert_eq!(urls[0].path(), "/api/v1/library/poster");
+    assert!(urls[0].query().unwrap().contains("imdb=tt1234567"));
+}
+
 #[tokio::test]
 #[ignore = "read-only integration check; set MEDIA_MANAGER_URL"]
 async fn live_library_queue_and_ranges() {

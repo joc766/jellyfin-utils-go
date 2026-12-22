@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,47 @@ fn shelf_index(kind: Kind, side: Side) -> usize {
     kind as usize * 2 + side as usize
 }
 
+pub fn job_folder(job: &Job) -> Option<&str> {
+    let media = job.media.as_ref()?;
+    if let Some(folder) = media.folder.as_deref().filter(|folder| !folder.is_empty()) {
+        return Some(folder);
+    }
+    media.browse_path.as_deref().and_then(folder_from_path)
+}
+
+fn folder_from_path(path: &str) -> Option<&str> {
+    let parts: Vec<_> = path.split('/').collect();
+    let index = parts
+        .iter()
+        .position(|part| *part == "raw" || *part == "compressed")?;
+    parts
+        .get(index + 2)
+        .copied()
+        .filter(|folder| !folder.is_empty())
+}
+
+fn kind_from_path(path: &str) -> Option<Kind> {
+    let parts: Vec<_> = path.split('/').collect();
+    parts.windows(2).find_map(|pair| {
+        if pair[0] == "raw" || pair[0] == "compressed" {
+            match pair[1] {
+                "movie" => Some(Kind::Movie),
+                "tv" => Some(Kind::Tv),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+fn title_matches(title: &Title, folder: &str, imdb: Option<&str>) -> bool {
+    title.folder == folder
+        || title.raw_folder == folder
+        || title.compressed_folder == folder
+        || imdb.is_some_and(|id| title.imdb().as_deref() == Some(id))
+}
+
 enum Update {
     Titles(u64, Kind, Side, Result<Vec<Title>>),
     Catalog(u64, Result<Catalog>),
@@ -86,6 +127,7 @@ enum Update {
     Jobs(u64, Result<JobPage>),
     JobChange(Result<()>, Result<JobPage>),
     Poster(usize, u64, String, Option<Pixels>),
+    QueuePoster(u64, String, Option<Pixels>),
     History(Result<JobPage>),
     Progress(Job),
     StreamClosed(u64),
@@ -110,6 +152,7 @@ pub struct State {
     pub inspections: Vec<Inspection>,
     pub active_inspection: Option<String>,
     pub jobs: Load<JobPage>,
+    pub queue_posters: Posters,
     pub queue_busy: bool,
     pub queue_error: Option<String>,
     pub confirm_cancel: Option<u64>,
@@ -159,6 +202,7 @@ impl State {
             inspections: Vec::new(),
             active_inspection: None,
             jobs: Load::default(),
+            queue_posters: Posters::default(),
             queue_busy: false,
             queue_error: None,
             confirm_cancel: None,
@@ -494,6 +538,168 @@ impl State {
         self.refresh_library();
     }
 
+    fn find_job_metadata(&self, folder: &str, kind: Kind) -> Option<(Title, Side)> {
+        let imdb = media_client::imdb_id(folder);
+        for side in [Side::Local, Side::Remote] {
+            if let Some(title) = self.shelves[shelf_index(kind, side)]
+                .titles
+                .value
+                .iter()
+                .flatten()
+                .find(|title| title_matches(title, folder, imdb.as_deref()))
+            {
+                return Some((title.clone(), side));
+            }
+        }
+        if kind == Kind::Movie
+            && self.kind == Kind::Movie
+            && let Some(movie) = self
+                .catalog
+                .value
+                .as_ref()
+                .and_then(|catalog| catalog.movies.as_ref())
+                .and_then(|movies| {
+                    movies.iter().find(|movie| {
+                        movie.folder == folder || imdb.as_deref().is_some_and(|id| movie.imdb == id)
+                    })
+                })
+        {
+            return Some((
+                Title {
+                    folder: movie.folder.clone(),
+                    ..Title::default()
+                },
+                Side::Local,
+            ));
+        }
+        None
+    }
+
+    pub fn job_kind(&self, job: &Job) -> Kind {
+        if let Some(media) = &job.media {
+            for path in [
+                media.browse_path.as_deref(),
+                media.input.as_deref(),
+                media.output.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(kind) = kind_from_path(path) {
+                    return kind;
+                }
+            }
+        }
+        if let Some(folder) = job_folder(job) {
+            let imdb = media_client::imdb_id(folder);
+            for kind in [Kind::Movie, Kind::Tv] {
+                for side in [Side::Local, Side::Remote] {
+                    if self.shelves[shelf_index(kind, side)]
+                        .titles
+                        .value
+                        .iter()
+                        .flatten()
+                        .any(|title| title_matches(title, folder, imdb.as_deref()))
+                    {
+                        return kind;
+                    }
+                }
+            }
+        }
+        self.kind
+    }
+
+    pub fn job_target(&self, job: &Job) -> Option<(Title, Side, Kind)> {
+        let folder = job_folder(job)?;
+        let kind = self.job_kind(job);
+        let side = if job.media.as_ref().and_then(|media| media.kind.as_deref()) == Some("download")
+        {
+            Side::Remote
+        } else {
+            Side::Local
+        };
+        if let Some((title, side)) = self.find_job_metadata(folder, kind) {
+            return Some((title, side, kind));
+        }
+        Some((
+            Title {
+                folder: folder.to_owned(),
+                ..Title::default()
+            },
+            side,
+            kind,
+        ))
+    }
+
+    pub fn job_title(&self, job: &Job) -> String {
+        if let Some((title, _, _)) = self.job_target(job) {
+            let name = title.name().trim();
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+        }
+        job.label.split(" · ").next().unwrap_or("Job").to_owned()
+    }
+
+    pub fn load_queue_posters(&mut self) {
+        if !self.queue_open {
+            return;
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        let jobs = self
+            .jobs
+            .value
+            .iter()
+            .flat_map(|page| &page.jobs)
+            .chain(self.history.value.iter().flat_map(|page| &page.jobs));
+        for job in jobs {
+            let Some(folder) = job_folder(job) else {
+                continue;
+            };
+            if !seen.insert(folder.to_owned()) {
+                continue;
+            }
+            let kind = self.job_kind(job);
+            let (title, side) = self.find_job_metadata(folder, kind).unwrap_or_else(|| {
+                (
+                    Title {
+                        folder: folder.to_owned(),
+                        ..Title::default()
+                    },
+                    Side::Local,
+                )
+            });
+            let urls = client.job_poster_urls(&title, Some(side), folder);
+            entries.push((folder.to_owned(), urls));
+        }
+        let send = self.send.clone();
+        let cache = self.image_cache.clone();
+        self.queue_posters.load_entries(
+            runtime,
+            client,
+            entries,
+            cache,
+            move |generation, folder, pixels| {
+                if send
+                    .send(Update::QueuePoster(generation, folder, pixels))
+                    .is_ok()
+                {
+                    waker();
+                }
+            },
+        );
+    }
+
     fn load_posters(&mut self, side: Side) {
         let index = shelf_index(self.kind, side);
         let shelf = &mut self.shelves[index];
@@ -521,6 +727,13 @@ impl State {
                 },
             );
         }
+    }
+
+    pub fn open_queue(&mut self) {
+        self.queue_open = true;
+        self.close_inspections();
+        self.refresh_jobs();
+        self.load_queue_posters();
     }
 
     pub fn refresh_jobs(&mut self) {
@@ -674,6 +887,7 @@ impl State {
                 Update::Jobs(generation, result) if generation == self.job_generation => {
                     self.jobs.finish(result);
                     self.watch_active();
+                    self.load_queue_posters();
                 }
                 Update::JobChange(result, snapshot) => {
                     self.queue_busy = false;
@@ -681,11 +895,18 @@ impl State {
                     self.jobs.finish(snapshot);
                     self.next_jobs = Instant::now() + Duration::from_secs(4);
                     self.watch_active();
+                    self.load_queue_posters();
                 }
                 Update::Poster(index, generation, folder, pixels) => self.shelves[index]
                     .posters
                     .accept(generation, folder, pixels),
-                Update::History(result) => self.history.finish(result),
+                Update::QueuePoster(generation, folder, pixels) => {
+                    self.queue_posters.accept(generation, folder, pixels)
+                }
+                Update::History(result) => {
+                    self.history.finish(result);
+                    self.load_queue_posters();
+                }
                 Update::Progress(job) => {
                     let finished = job.finished;
                     if let Some(existing) = self.jobs.value.as_mut().and_then(|page| {
@@ -755,13 +976,23 @@ impl State {
                 finished: false,
                 percent: 46.0,
                 error: None,
-                remaining_seconds: Some(75.0),
+                elapsed_seconds: 896.0,
+                remaining_seconds: Some(3725.0),
+                speed: Some("1.25".into()),
                 transfer_bytes_per_second: None,
                 can_pause: true,
                 cleaning_up: false,
                 transfer_phase: None,
-                media: None,
-                encode_pass: None,
+                media: Some(media_client::JobMedia {
+                    folder: Some("Example Movie (1976)".into()),
+                    input: Some("raw/movie/Example Movie (1976)/Example Movie (1976).mkv".into()),
+                    output: Some(
+                        "compressed/movie/Example Movie (1976)/Example Movie - CRF 18.mp4".into(),
+                    ),
+                    kind: None,
+                    browse_path: None,
+                }),
+                encode_pass: Some(1),
             }],
             next_before_id: None,
         });

@@ -98,13 +98,17 @@ impl Title {
     }
 
     pub fn imdb(&self) -> Option<String> {
-        let (_, tag) = self.folder.strip_suffix(']')?.rsplit_once('[')?;
-        let tag = tag.to_ascii_lowercase();
-        let id = tag.strip_prefix("imdbid-").unwrap_or(&tag);
-        let digits = id.strip_prefix("tt")?;
-        ((5..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| id.to_owned())
+        imdb_id(&self.folder)
     }
+}
+
+pub fn imdb_id(folder: &str) -> Option<String> {
+    let (_, tag) = folder.strip_suffix(']')?.rsplit_once('[')?;
+    let tag = tag.to_ascii_lowercase();
+    let id = tag.strip_prefix("imdbid-").unwrap_or(&tag);
+    let digits = id.strip_prefix("tt")?;
+    ((5..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| id.to_owned())
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -299,7 +303,10 @@ pub struct Job {
     pub finished: bool,
     pub percent: f64,
     pub error: Option<String>,
+    #[serde(default)]
+    pub elapsed_seconds: f64,
     pub remaining_seconds: Option<f64>,
+    pub speed: Option<String>,
     pub transfer_bytes_per_second: Option<f64>,
     #[serde(default)]
     pub can_pause: bool,
@@ -499,6 +506,21 @@ impl Client {
             && let Some(url) = cached
         {
             urls.push(url);
+        }
+        urls
+    }
+
+    pub fn job_poster_urls(&self, title: &Title, side: Option<Side>, folder: &str) -> Vec<Url> {
+        let mut urls = side
+            .map(|side| self.poster_urls(title, side))
+            .unwrap_or_default();
+        if let Some(id) = imdb_id(folder) {
+            let fallback = self.url("library/poster", &[("imdb", &id), ("art", "poster")]);
+            if !urls.contains(&fallback) {
+                urls.push(fallback);
+            }
+        } else if urls.is_empty() {
+            urls.push(self.url("movies/poster", &[("folder", folder)]));
         }
         urls
     }
