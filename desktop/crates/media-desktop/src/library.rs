@@ -102,7 +102,9 @@ pub fn page(s: &State) -> El {
                                     cards = cards
                                         .children(titles.iter().map(|title| card(s, *side, title)));
                                     if titles.len() == 1 {
-                                        cards = cards.child(el().grow(1.0).min_w(0.0));
+                                        cards = cards.child(
+                                            el().grow(1.0).min_w(0.0).padding(10.0).a11y_hidden(),
+                                        );
                                     }
                                     cards
                                 }
