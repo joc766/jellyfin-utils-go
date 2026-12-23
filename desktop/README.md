@@ -21,6 +21,8 @@ Queue separates running, waiting and paused jobs, follows live progress, and sup
 
 Title pages show active queue work directly on the affected copy card: uploads and compression progress on the local card, downloads on the Jellyfin card, and VMAF tests on the local compressed card. The circular indicator is vertically centered with a one-word task label (`upload`, `download`, `vmaf`, or `compress`); pausable jobs have a pause/resume button in the ring, and non-pausable jobs show their job-type icon. Queued jobs for that card appear as a clickable `N queued` badge beside the Local drive or Jellyfin heading, which opens the queue. Copy cards omit Raw/Compressed labels and tags, which are shown by the selected tab and filename label.
 
+Library and title pages show a highlighted bottom bar for the currently running job, with its title, action or transfer phase, progress, percent, remaining time, and waiting count. Clicking the bar opens the Queue.
+
 Use **Open web app** to start transfers, encodes and disc workflows, edit artwork, tags and settings, or run cleanup. Desktop still defers storage totals, VMAF submissions, Raw video and audio previews, multi-file comparison, notifications, and packaging.
 
 ```sh
