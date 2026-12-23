@@ -490,20 +490,23 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
             size(job.transfer_total_bytes)
         ))
     });
-    let mut card = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .min_w(0.0)
-                .child(title_el)
-                .child(action_badge),
-        )
-        .children(phase.map(muted));
+    let mut card = col().grow(1.0).min_w(0.0).gap(6.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .min_w(0.0)
+            .child(title_el)
+            .child(action_badge),
+    );
+    let mut info_line = row().w_full().h(18.0).gap(10.0).items_center();
+    if let Some(phase) = phase {
+        info_line = info_line.child(muted(phase));
+    }
+    if let Some(byte_progress) = byte_progress {
+        info_line = info_line.child(byte_progress);
+    }
+    card = card.child(info_line);
     let mut bar = row().grow(1.0).h(4.0).radius(2.0).fill(theme().bg);
     if percent > 0.0 {
         bar = bar
@@ -514,7 +517,7 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
             )
             .child(el().grow((100.0 - percent) as f32));
     }
-    card = card.children(byte_progress).child(
+    card = card.child(
         row()
             .w_full()
             .gap(10.0)
