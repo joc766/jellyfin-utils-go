@@ -36,6 +36,12 @@ pub static ARROW_LEFT: Icon = Icon {
     body: r#"<path d="M19 12H5m6-6-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static SEARCH: Icon = Icon {
+    name: "mm-search",
+    view: 24.0,
+    body: r#"<circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M20 20l-4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+};
+
 pub static CHEVRON_RIGHT: Icon = Icon {
     name: "mm-chevron-right",
     view: 24.0,

@@ -57,9 +57,13 @@ pub fn page(s: &State) -> El {
             |s| s.browse(Kind::Tv),
         ))
         .child(
-            search_field("library-search", "Search local and remote titles", &s.query)
-                .on_edit(|s: &mut State| &mut s.query)
-                .w(260.0),
+            search_field(
+                "library-search",
+                "Search local and remote titles",
+                &s.query,
+                |s: &mut State| &mut s.query,
+            )
+            .w(260.0),
         )
         .child(el().grow(1.0))
         .child(icon_text_button(
@@ -351,15 +355,29 @@ pub fn version_tabs(tree: Tree) -> El {
         )
 }
 
-pub fn search_field(key: &'static str, label: &'static str, field: &TextEdit) -> El {
-    text_input(field, type_::BODY)
-        .key(key)
-        .label(label)
-        .placeholder(label, theme().text_secondary)
-        .single_line()
-        .align_y(Align::Center)
+pub fn search_field(
+    key: &'static str,
+    label: &'static str,
+    field: &TextEdit,
+    on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
+) -> El {
+    row()
+        .items_center()
+        .gap(6.0)
         .h(34.0)
         .px(9.0)
         .radius(7.0)
         .fill(theme().control_track)
+        .child(glyph(&icons::SEARCH, 15.0, theme().text_secondary))
+        .child(
+            text_input(field, type_::BODY)
+                .key(key)
+                .label(label)
+                .placeholder(label, theme().text_secondary)
+                .single_line()
+                .align_y(Align::Center)
+                .grow(1.0)
+                .min_w(0.0)
+                .on_edit(on_edit),
+        )
 }

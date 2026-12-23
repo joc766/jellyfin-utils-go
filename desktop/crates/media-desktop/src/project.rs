@@ -241,12 +241,16 @@ fn files(s: &State, project: &Project) -> El {
             row()
                 .gap(8.0)
                 .child(
-                    search_field("file-search", "Find files", &project.query)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .on_edit(|s: &mut State| {
+                    search_field(
+                        "file-search",
+                        "Find files",
+                        &project.query,
+                        |s: &mut State| {
                             &mut s.project.as_mut().expect("project search field").query
-                        }),
+                        },
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
                 )
                 .child(button(
                     "not-on-jellyfin",
