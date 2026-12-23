@@ -469,6 +469,18 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
     let percent_el = text(format!("{percent:.1}%"))
         .font(type_::TITLE)
         .color(percent_color);
+    let transfer = job
+        .media
+        .as_ref()
+        .and_then(|media| media.kind.as_deref())
+        .is_some_and(|kind| kind == "transfer" || kind == "download");
+    let byte_progress = (transfer && job.transfer_total_bytes > 0).then(|| {
+        muted(format!(
+            "{} of {}",
+            size(job.bytes.min(job.transfer_total_bytes)),
+            size(job.transfer_total_bytes)
+        ))
+    });
     let mut card = col().grow(1.0).min_w(0.0).gap(6.0);
     if job.finished {
         card = card
@@ -493,17 +505,10 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
                 )
                 .child(el().grow((100.0 - percent) as f32));
         }
-        let mut line = row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .min_w(0.0)
-            .child(muted(subtitle).grow(1.0));
-        if let Some(actions) = actions {
-            line = line.child(actions);
-        }
         card = card
             .child(row().w_full().items_center().min_w(0.0).child(title_el))
+            .child(muted(subtitle))
+            .children(byte_progress.clone())
             .child(
                 row()
                     .w_full()
@@ -511,8 +516,7 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
                     .items_center()
                     .child(bar)
                     .child(percent_el),
-            )
-            .child(line);
+            );
     }
     let remaining = if job.finished {
         "—".to_owned()
@@ -521,11 +525,6 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
     } else {
         "—".to_owned()
     };
-    let transfer = job
-        .media
-        .as_ref()
-        .and_then(|media| media.kind.as_deref())
-        .is_some_and(|kind| kind == "transfer" || kind == "download");
     let (speed_label, speed_value) = if transfer {
         (
             "Rsync rate",
@@ -552,6 +551,9 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
                 ),
         )
     };
+    if job.finished {
+        card = card.children(byte_progress);
+    }
     card = card.child(
         row()
             .w_full()
@@ -561,12 +563,16 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
             .child(metric("Est. remaining", remaining))
             .child(metric(speed_label, speed_value)),
     );
-    if transfer && job.transfer_total_bytes > 0 {
-        card = card.child(muted(format!(
-            "{} of {}",
-            size(job.bytes.min(job.transfer_total_bytes)),
-            size(job.transfer_total_bytes)
-        )));
+    if let Some(actions) = actions {
+        card = card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .min_w(0.0)
+                .child(el().grow(1.0))
+                .child(actions),
+        );
     }
     if let Some(error) = &job.error {
         card = card.child(body(error));
