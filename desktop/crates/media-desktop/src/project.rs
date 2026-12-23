@@ -1,6 +1,6 @@
-use media_client::{FileCopy, Job, Kind, Side, Stream, Tag, TitleFile, Tree};
+use media_client::{FileCopy, Job, Kind, Quality, Side, Stream, Tag, TitleFile, Tree};
 use rune::tok::{self, type_};
-use rune::{El, ScrollSpec, SurfaceFit, col, el, row, text};
+use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, text};
 
 use crate::icons;
 use crate::library::{image, search_field, tree_name, version_tabs};
@@ -421,7 +421,7 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
         ));
     }
     header = header.child(el().grow(1.0));
-    let body_col = col()
+    let mut body_col = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(4.0)
@@ -431,14 +431,15 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
         } else {
             &copy.name
         }))
-        .child(muted(size(copy.bytes)))
-        .children(copy.vmaf.iter().map(|score| {
-            muted(format!(
-                "VMAF {:.2} · {}",
-                score.score,
-                if score.full { "Full" } else { "Sample" }
-            ))
-        }));
+        .child(muted(size(copy.bytes)));
+    if let Some(score) = primary_vmaf(copy) {
+        let extra = copy.vmaf.len().saturating_sub(1);
+        let mut row = row().gap(6.0).items_center().child(vmaf_badge(score));
+        if extra > 0 {
+            row = row.child(muted(format!("+{extra} tests")));
+        }
+        body_col = body_col.child(row);
+    }
     let mut card = row()
         .grow(1.0)
         .min_w(0.0)
@@ -562,6 +563,11 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
                 stream_summary(track),
             ));
         }
+    }
+    if !info.copy.vmaf.is_empty()
+        || (info.side == Side::Local && tree == Tree::Compressed && info.copy.is_video())
+    {
+        content = content.child(vmaf_section(&info.copy.vmaf));
     }
     if info.copy.is_video() {
         content = content.children(load_status(&info.details, "file information"));
@@ -736,6 +742,159 @@ fn inspection_tab(s: &State, tab: &Inspection, width: f32) -> El {
                 .on_press(move |s: &mut State| s.close_inspection(&close_key))
                 .child(glyph(&icons::CLOSE, 12.0, theme().text_secondary)),
         ))
+}
+
+fn primary_vmaf(copy: &FileCopy) -> Option<&Quality> {
+    copy.vmaf
+        .iter()
+        .filter(|test| test.full)
+        .max_by_key(|test| test.tested)
+        .or_else(|| copy.vmaf.iter().max_by_key(|test| test.tested))
+}
+
+fn vmaf_tier(score: f64) -> (&'static str, Color) {
+    if score >= 95.0 {
+        ("Excellent", rune::oklch(0.78, 0.13, 152.0))
+    } else if score >= 90.0 {
+        ("Good", rune::oklch(0.76, 0.14, 250.0))
+    } else if score >= 80.0 {
+        ("Fair", rune::oklch(0.78, 0.12, 75.0))
+    } else {
+        ("Low", rune::oklch(0.68, 0.16, 25.0))
+    }
+}
+
+fn vmaf_badge(test: &Quality) -> El {
+    let (_, color) = vmaf_tier(test.score);
+    let mode = if test.full { "Full" } else { "Sample" };
+    el().px(8.0)
+        .h(21.0)
+        .items_center()
+        .radius(10.5)
+        .fill(color.alpha(0.16))
+        .border(1.0, color.alpha(0.30))
+        .child(
+            text(format!("VMAF {:.1} · {mode}", test.score))
+                .font(type_::LABEL)
+                .color(color),
+        )
+}
+
+fn vmaf_clock(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    format!(
+        "{:02}:{:02}:{:02}",
+        total / 3600,
+        total / 60 % 60,
+        total % 60
+    )
+}
+
+fn fps_text(rate: &str) -> Option<String> {
+    let fps = if let Some((numerator, denominator)) = rate.split_once('/') {
+        let num: f64 = numerator.parse().ok()?;
+        let den: f64 = denominator.parse().ok()?;
+        if den == 0.0 {
+            return None;
+        }
+        num / den
+    } else {
+        rate.parse().ok()?
+    };
+    (fps.is_finite() && fps > 0.0).then(|| format!("{fps:.3} fps"))
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn vmaf_section(tests: &[Quality]) -> El {
+    let mut section = col()
+        .w_full()
+        .gap(8.0)
+        .padding(10.0)
+        .radius(8.0)
+        .fill(theme().bg)
+        .child(body("VMAF quality"));
+    if tests.is_empty() {
+        return section.child(muted("Not tested"));
+    }
+    let mut sorted: Vec<&Quality> = tests.iter().collect();
+    sorted.sort_by(|a, b| b.full.cmp(&a.full).then(b.tested.cmp(&a.tested)));
+    for (index, test) in sorted.into_iter().enumerate() {
+        let (tier, color) = vmaf_tier(test.score);
+        let mut item = col()
+            .key(format!("vmaf-{index}"))
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .radius(6.0)
+            .fill(theme().control_track)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(format!("{:.2}", test.score))
+                            .font(type_::TITLE)
+                            .color(color),
+                    )
+                    .child(text(tier).font(type_::LABEL).color(color))
+                    .child(el().grow(1.0))
+                    .child(muted(if test.full { "Full title" } else { "Sample" })),
+            );
+        if !test.full && test.duration > 0.0 {
+            item = item.child(muted(format!(
+                "Sample range {}–{}",
+                vmaf_clock(test.start),
+                vmaf_clock(test.start + test.duration)
+            )));
+        }
+        let mut meta = Vec::new();
+        if test.width > 0 && test.height > 0 {
+            meta.push(format!("{} × {}", test.width, test.height));
+        }
+        if let Some(rate) = fps_text(&test.rate) {
+            meta.push(rate);
+        }
+        if test.frames > 0 {
+            meta.push(format!("{} frames", test.frames));
+        }
+        if !test.model.is_empty() {
+            meta.push(test.model.clone());
+        }
+        if !meta.is_empty() {
+            item = item.child(text(meta.join(" · ")).color(theme().text_secondary).wrap());
+        }
+        if test.tested > 0
+            && let Ok(date) = time::OffsetDateTime::from_unix_timestamp(test.tested / 1000)
+        {
+            item = item.child(muted(format!(
+                "Tested {} UTC",
+                date.format(time::macros::format_description!(
+                    "[year]-[month]-[day] [hour]:[minute]"
+                ))
+                .unwrap_or_default()
+            )));
+        }
+        if !test.raw.is_empty() {
+            item = item.child(
+                text(format!("Raw: {}", basename(&test.raw)))
+                    .color(theme().text_secondary)
+                    .wrap(),
+            );
+        }
+        if !test.output.is_empty() {
+            item = item.child(
+                text(format!("Output: {}", basename(&test.output)))
+                    .color(theme().text_secondary)
+                    .wrap(),
+            );
+        }
+        section = section.child(item);
+    }
+    section
 }
 
 fn property(label: impl Into<String>, value: impl Into<String>) -> El {
@@ -917,6 +1076,37 @@ mod tests {
             source: None,
             check: None,
         }
+    }
+
+    #[test]
+    fn prefers_the_latest_full_vmaf_result() {
+        let copy = FileCopy {
+            vmaf: vec![
+                Quality {
+                    score: 98.0,
+                    full: true,
+                    tested: 100,
+                    ..Quality::default()
+                },
+                Quality {
+                    score: 99.0,
+                    full: false,
+                    tested: 200,
+                    ..Quality::default()
+                },
+                Quality {
+                    score: 97.0,
+                    full: true,
+                    tested: 300,
+                    ..Quality::default()
+                },
+            ],
+            ..FileCopy::default()
+        };
+        let primary = primary_vmaf(&copy).unwrap();
+        assert_eq!(primary.score, 97.0);
+        assert_eq!(vmaf_tier(95.0).0, "Excellent");
+        assert_eq!(vmaf_tier(80.0).0, "Fair");
     }
 
     #[test]

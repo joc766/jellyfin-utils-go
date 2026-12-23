@@ -111,11 +111,33 @@ pub fn imdb_id(folder: &str) -> Option<String> {
         .then(|| id.to_owned())
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Quality {
+    #[serde(default)]
     pub score: f64,
+    #[serde(default)]
     pub full: bool,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub rate: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub duration: f64,
+    #[serde(default)]
+    pub frames: u64,
+    #[serde(default)]
+    pub tested: i64,
+    #[serde(default)]
+    pub raw: String,
+    #[serde(default)]
+    pub output: String,
 }
 
 #[derive(Debug, Deserialize)]
