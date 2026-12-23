@@ -289,9 +289,8 @@ fn queue(s: &State) -> El {
 }
 
 fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirming: bool) -> El {
-    let mut card = job_row(s, job);
     if !enabled || job.cleaning_up || matches!(job.status.as_str(), "pausing" | "cancelling") {
-        return card;
+        return job_row(s, job);
     }
     let id = job.id;
     let interruptible = job.transfer_phase.as_deref() != Some("publishing");
@@ -301,7 +300,8 @@ fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirmi
         } else {
             "The job will stop. A running rip can discard its partial file."
         };
-        return card
+        let confirm = col()
+            .gap(6.0)
             .child(body(format!("Cancel job #{id}? {impact}")))
             .child(
                 row()
@@ -316,6 +316,7 @@ fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirmi
                         move |s| s.queue_action(JobAction::Cancel(id)),
                     )),
             );
+        return job_card(s, job, None, Some(confirm));
     }
     let mut controls = row().gap(6.0);
     if let Some(i) = waiting.iter().position(|&queued| queued == id) {
@@ -367,8 +368,7 @@ fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirmi
             move |s| s.confirm_cancel = Some(id),
         ));
     }
-    card = card.child(controls);
-    card
+    job_card(s, job, Some(controls), None)
 }
 
 fn metric(label: &'static str, value: String) -> El {
@@ -385,7 +385,54 @@ fn metric(label: &'static str, value: String) -> El {
         )
 }
 
+fn job_card(s: &State, job: &Job, actions: Option<El>, confirm: Option<El>) -> El {
+    let body = row()
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .min_w(0.0)
+        .child(job_poster(s, job))
+        .child(job_content(s, job, actions));
+    let mut card = col()
+        .key(format!("job-{}", job.id))
+        .w_full()
+        .max_w(900.0)
+        .gap(9.0)
+        .padding(12.0)
+        .radius(8.0)
+        .fill(theme().control_track)
+        .child(body);
+    if let Some(confirm) = confirm {
+        card = card.child(confirm);
+    }
+    card
+}
+
 fn job_row(s: &State, job: &Job) -> El {
+    job_card(s, job, None, None)
+}
+
+fn job_poster(s: &State, job: &Job) -> El {
+    let poster = job_folder(job).and_then(|folder| s.queue_posters.get(folder));
+    let poster_el = el()
+        .size(46.0, 69.0)
+        .radius(6.0)
+        .fill(theme().bg)
+        .a11y_hidden();
+    if let Some(poster) = poster {
+        poster_el.pixels_fit(poster, SurfaceFit::Fit)
+    } else {
+        poster_el
+            .center()
+            .child(muted(if s.job_kind(job) == Kind::Tv {
+                "TV"
+            } else {
+                "Film"
+            }))
+    }
+}
+
+fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
     let percent = job.percent.clamp(0.0, 100.0);
     let title = s.job_title(job);
     let action = job_action(job);
@@ -393,25 +440,12 @@ fn job_row(s: &State, job: &Job) -> El {
         Some(phase) => format!("{action} · {phase} · #{}", job.id),
         None => format!("{action} · #{}", job.id),
     };
-    let kind = s.job_kind(job);
-    let poster = job_folder(job).and_then(|folder| s.queue_posters.get(folder));
-    let poster_el = el()
-        .size(46.0, 69.0)
-        .radius(6.0)
-        .fill(theme().bg)
-        .a11y_hidden();
-    let poster_el = if let Some(poster) = poster {
-        poster_el.pixels_fit(poster, SurfaceFit::Fit)
-    } else {
-        poster_el
-            .center()
-            .child(muted(if kind == Kind::Tv { "TV" } else { "Film" }))
-    };
     let title_el = if let Some((target_title, side, target_kind)) = s.job_target(job) {
         el().key(format!("job-title-{}", job.id))
             .role("button")
             .label(format!("Open {title}"))
             .focusable(true)
+            .grow(1.0)
             .min_w(0.0)
             .items_center()
             .cursor(Cursor::Pointer)
@@ -425,51 +459,60 @@ fn job_row(s: &State, job: &Job) -> El {
                     .truncate(),
             )
     } else {
-        body(title.clone())
+        body(title.clone()).grow(1.0).min_w(0.0)
     };
     let percent_color = if job.finished {
         theme().text_secondary
     } else {
         tok::accent(0, true)
     };
-    let mut card = col()
-        .key(format!("job-{}", job.id))
-        .gap(9.0)
-        .padding(12.0)
-        .radius(8.0)
-        .fill(theme().control_track)
-        .child(
-            row()
-                .gap(12.0)
-                .items_center()
-                .min_w(0.0)
-                .child(poster_el)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .child(title_el)
-                        .child(muted(subtitle)),
-                )
-                .child(
-                    text(format!("{percent:.1}%"))
-                        .font(type_::TITLE)
-                        .color(percent_color),
-                ),
-        );
-    if !job.finished {
-        let mut bar = row().h(5.0).w_full().radius(3.0).fill(theme().bg);
+    let percent_el = text(format!("{percent:.1}%"))
+        .font(type_::TITLE)
+        .color(percent_color);
+    let mut card = col().grow(1.0).min_w(0.0).gap(6.0);
+    if job.finished {
+        card = card
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .min_w(0.0)
+                    .child(title_el)
+                    .child(percent_el),
+            )
+            .child(muted(subtitle));
+    } else {
+        let mut bar = row().grow(1.0).h(4.0).radius(2.0).fill(theme().bg);
         if percent > 0.0 {
             bar = bar
                 .child(
                     el().grow(percent as f32)
-                        .radius(3.0)
+                        .radius(2.0)
                         .fill(tok::accent(0, true)),
                 )
                 .child(el().grow((100.0 - percent) as f32));
         }
-        card = card.child(bar);
+        let mut line = row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .min_w(0.0)
+            .child(muted(subtitle).grow(1.0));
+        if let Some(actions) = actions {
+            line = line.child(actions);
+        }
+        card = card
+            .child(row().w_full().items_center().min_w(0.0).child(title_el))
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .child(bar)
+                    .child(percent_el),
+            )
+            .child(line);
     }
     let remaining = if job.finished {
         "—".to_owned()
