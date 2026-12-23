@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use media_client::{Job, Kind, Side, Title, Tree};
-use rune::tok::type_;
+use rune::tok::{self, type_};
 use rune::{
     Align, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, col, el, row, text_input,
 };
@@ -225,7 +225,7 @@ fn card(s: &State, side: Side, title: &Title) -> El {
     {
         labels = labels.child(muted(missing));
     }
-    if let Some(job) = s.jobs.value.iter().flat_map(|page| &page.jobs).find(|job| {
+    let active_job = s.jobs.value.iter().flat_map(|page| &page.jobs).find(|job| {
         !job.finished
             && job.media.as_ref().is_some_and(|media| {
                 let folders = [&title.folder, &title.raw_folder, &title.compressed_folder];
@@ -241,7 +241,8 @@ fn card(s: &State, side: Side, title: &Title) -> El {
                             .and_then(|path| path.split('/').nth(2))
                             .is_some_and(|folder| folders.iter().any(|name| *name == folder)))
             })
-    }) {
+    });
+    if let Some(job) = active_job {
         labels = labels.child(muted(job_text(job)));
     } else if side == Side::Local
         && let Some(movie) = movie
@@ -268,19 +269,28 @@ fn card(s: &State, side: Side, title: &Title) -> El {
             labels = labels.child(muted(format!("{} local", size(bytes))));
         }
     }
+    let running = active_job
+        .is_some_and(|job| !matches!(job.status.as_str(), "queued" | "paused") && !job.cleaning_up);
     let poster = s.shelf(side).posters.get(&title.folder);
     let open = title.clone();
+    let card = row()
+        .key(format!("title-{side}-{}", title.folder))
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(10.0)
+        .items_center()
+        .gap(12.0)
+        .radius(11.0)
+        .fill(theme().control_track);
+    let card = if running {
+        let accent = tok::accent(0, true);
+        card.linear_gradient(0.0, [(0.0, accent.alpha(0.22)), (1.0, accent.alpha(0.07))])
+            .border(1.0, accent.alpha(0.30))
+    } else {
+        card
+    };
     interactive(
-        row()
-            .key(format!("title-{side}-{}", title.folder))
-            .grow(1.0)
-            .min_w(0.0)
-            .padding(10.0)
-            .items_center()
-            .gap(12.0)
-            .radius(11.0)
-            .fill(theme().control_track)
-            .role("button")
+        card.role("button")
             .label(format!("{label} · {side} · {version}"))
             .focusable(true)
             .on_press(move |s: &mut State| s.open_project(open.clone(), side))
