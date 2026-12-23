@@ -9,11 +9,11 @@ mod project;
 mod state;
 mod view;
 
-use rune::AppSpec;
+use rune::{App, AppSpec};
 use state::State;
 
 fn main() {
-    rune::run(AppSpec {
+    App::new(AppSpec {
         min_size: Some((830.0, 470.0)),
         setup: Some(State::setup),
         poll: Some(State::poll),
@@ -66,7 +66,13 @@ fn main() {
             ("queue", |state| state.fixture(true)),
         ],
         ..AppSpec::new("Media Manager", (1280.0, 800.0), State::new, view::app)
-    });
+    })
+    .on_power(|state, event, _| {
+        if matches!(event, rune::PowerEvent::DidWake { user: true }) {
+            state.refresh_jobs_on_wake();
+        }
+    })
+    .run();
 }
 
 fn fixture_details() -> media_client::FileInfo {
@@ -219,6 +225,8 @@ mod tests {
         click(&mut app, "info-remote");
         assert_eq!(app.state.inspections.len(), 2);
         assert_eq!(app.state.active_inspection().unwrap().side, Side::Remote);
+        app.settle_all();
+        app.frame(0.0);
         click(&mut app, &format!("inspect-tab-Local-{path}"));
         assert_eq!(app.state.active_inspection().unwrap().side, Side::Local);
         click(&mut app, "close-file-info");
@@ -233,6 +241,66 @@ mod tests {
         click(&mut app, "back-library");
         assert!(app.state.inspections.is_empty());
         assert!(app.state.project.is_none());
+    }
+
+    #[test]
+    fn file_info_pushes_the_workspace_without_fading() {
+        fn element(app: &Runtime<State>, key: &str) -> rune::ElementInfo {
+            app.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+                .unwrap_or_else(|| panic!("{key} not mounted"))
+        }
+
+        let mut state = State::new();
+        state.fixture_project();
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut app = Runtime::new(state, view::app, (1000.0, 760.0), env);
+        app.frame(0.0);
+        let closed = element(&app, "project-main");
+        let toolbar = element(&app, "library").rect;
+
+        click(&mut app, "info-local");
+        app.frame(0.07);
+        let opening = element(&app, "project-main");
+        let panel = element(&app, "file-info");
+        assert!(opening.rect[2] < closed.rect[2]);
+        assert_eq!(opening.path, closed.path);
+        assert_eq!(opening.opacity, 1.0);
+        assert_eq!(panel.opacity, 1.0);
+        assert_eq!(panel.rect[2], 370.0);
+        assert_eq!(element(&app, "library").rect, toolbar);
+
+        app.settle_all();
+        app.frame(0.0);
+        let opened = element(&app, "project-main");
+        assert!(opened.rect[2] < opening.rect[2]);
+        assert!((closed.rect[2] - opened.rect[2] - 384.0).abs() < 0.5);
+        assert!(element(&app, "file-info").rect[0] < panel.rect[0]);
+
+        click(&mut app, "info-remote");
+        assert_eq!(element(&app, "project-main").rect, opened.rect);
+        assert_eq!(element(&app, "file-info").opacity, 1.0);
+        click(&mut app, "close-file-info");
+        assert_eq!(element(&app, "project-main").rect, opened.rect);
+
+        click(&mut app, "close-file-info");
+        app.frame(0.04);
+        let closing = element(&app, "project-main");
+        assert!(closing.rect[2] > opened.rect[2] && closing.rect[2] < closed.rect[2]);
+        let panel = element(&app, "file-info");
+        assert!(panel.inert);
+        assert_eq!(panel.opacity, 1.0);
+
+        for _ in 0..24 {
+            app.frame(1.0 / 60.0);
+        }
+        assert!((element(&app, "project-main").rect[2] - closed.rect[2]).abs() < 0.5);
+        assert!(app.state.closing_inspection.is_none());
+        assert!(app.find("file-info").is_none());
     }
 
     #[test]

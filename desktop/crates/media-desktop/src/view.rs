@@ -192,17 +192,7 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
     } else if let Some(preview) = &s.preview {
         crate::project::player(preview)
     } else if let Some(project) = &s.project {
-        if let Some(info) = s.active_inspection() {
-            row()
-                .grow(1.0)
-                .min_h(0.0)
-                .min_w(0.0)
-                .gap(14.0)
-                .child(crate::project::page(s, project))
-                .child(crate::project::file_info(s, info))
-        } else {
-            crate::project::page(s, project)
-        }
+        crate::project::workspace(s, project)
     } else {
         crate::library::page(s)
     };

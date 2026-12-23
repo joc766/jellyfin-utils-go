@@ -1,6 +1,6 @@
 use media_client::{FileCopy, Job, Kind, Quality, Side, Stream, Tag, TitleFile, Tree};
 use rune::tok::{self, type_};
-use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, text};
+use rune::{Color, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el, row, text};
 
 use crate::icons;
 use crate::library::{image, search_field, tree_name, version_tabs};
@@ -11,7 +11,60 @@ use crate::view::{
     load_status, muted, size, theme,
 };
 
-pub fn page(s: &State, project: &Project) -> El {
+const INSPECTOR_WIDTH: f32 = 370.0;
+const INSPECTOR_GAP: f32 = 14.0;
+
+pub fn workspace(s: &State, project: &Project) -> El {
+    let active = s.active_inspection();
+    let mut inspector = row()
+        .key("inspector-slot")
+        .w(0.0)
+        .min_w(0.0)
+        .h_full()
+        .shrink_by(0.0)
+        .clip_x()
+        .animated_width(
+            if active.is_some() {
+                INSPECTOR_WIDTH + INSPECTOR_GAP
+            } else {
+                0.0
+            },
+            Spring::new(0.23, 0.0),
+        )
+        .on_layout_tx(|s: &mut State, rect, tx| {
+            if rect[2] <= INSPECTOR_GAP && s.closing_inspection.is_some() {
+                s.closing_inspection = None;
+            } else {
+                tx.live_only();
+            }
+        });
+    if let Some(info) = active.or(s.closing_inspection.as_ref()) {
+        let tabs = if active.is_some() {
+            &s.inspections
+        } else {
+            std::slice::from_ref(info)
+        };
+        let panel = file_info(s, info, tabs);
+        // The last tab stays visible during close but stops receiving input.
+        let panel = if active.is_some() {
+            panel
+        } else {
+            panel.inert()
+        };
+        inspector = inspector
+            .child(el().w(INSPECTOR_GAP).shrink_by(0.0))
+            .child(panel);
+    }
+    row()
+        .key("project-workspace")
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(page(s, project))
+        .child(inspector)
+}
+
+fn page(s: &State, project: &Project) -> El {
     let movie = s.movie(&project.title);
     let title = movie.map_or_else(|| project.title.name(), |movie| &movie.title);
     let metadata = movie.map(|movie| {
@@ -73,7 +126,9 @@ pub fn page(s: &State, project: &Project) -> El {
         .child(overview)
         .child(artwork);
     col()
+        .key("project-main")
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
         .gap(10.0)
         .child(
@@ -494,7 +549,7 @@ fn task_word(job: &Job) -> &'static str {
     }
 }
 
-pub fn file_info(s: &State, info: &Inspection) -> El {
+fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
     let tree = if info.copy.path.starts_with("raw/") {
         Tree::Raw
     } else {
@@ -502,7 +557,8 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
     };
     let filename = info.copy.path.rsplit('/').next().unwrap_or(&info.copy.path);
     let mut content = col()
-        .key("file-info-scroll")
+        .key(format!("file-info-scroll-{}", info.key))
+        .transition(Transition::none())
         .grow(1.0)
         .min_h(0.0)
         .gap(7.0)
@@ -651,9 +707,11 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
     }
     col()
         .key("file-info")
+        .transition(Transition::none())
         .role("region")
         .label("File information")
-        .w(370.0)
+        .w(INSPECTOR_WIDTH)
+        .shrink_by(0.0)
         .h_full()
         .min_h(0.0)
         .padding(16.0)
@@ -661,8 +719,8 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
         .radius(10.0)
         .fill(theme().control_track)
         .child({
-            let count = s.inspections.len().max(1) as f32;
-            let width = if s.inspections.len() <= 1 {
+            let count = tabs.len() as f32;
+            let width = if tabs.len() == 1 {
                 300.0
             } else {
                 ((338.0 - 4.0 * (count - 1.0)) / count).max(150.0)
@@ -673,9 +731,8 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
                 .gap(4.0)
                 .scroll_x()
                 .children(
-                    s.inspections
-                        .iter()
-                        .map(|tab| inspection_tab(s, tab, width)),
+                    tabs.iter()
+                        .map(|tab| inspection_tab(tab, width, tab.key == info.key)),
                 )
         })
         .child(
@@ -700,8 +757,7 @@ pub fn file_info(s: &State, info: &Inspection) -> El {
         .child(content)
 }
 
-fn inspection_tab(s: &State, tab: &Inspection, width: f32) -> El {
-    let selected = s.active_inspection.as_deref() == Some(tab.key.as_str());
+fn inspection_tab(tab: &Inspection, width: f32, selected: bool) -> El {
     let key = tab.key.clone();
     let close_key = tab.key.clone();
     let side = match tab.side {
@@ -712,6 +768,8 @@ fn inspection_tab(s: &State, tab: &Inspection, width: f32) -> El {
     let tab_id = format!("inspect-tab-{side}-{}", tab.copy.path);
     let close_id = format!("inspect-close-{side}-{}", tab.copy.path);
     row()
+        .key(format!("inspection-{}", tab.key))
+        .transition(Transition::none())
         .w(width)
         .gap(2.0)
         .items_center()

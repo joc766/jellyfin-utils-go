@@ -126,11 +126,11 @@ enum Update {
     Artwork(u64, Option<Pixels>, Option<Pixels>),
     Inspection(String, u64, Result<FileInfo>),
     Jobs(u64, Result<JobPage>),
-    JobChange(Result<()>, Result<JobPage>),
+    JobChange(u64, Result<()>, Result<JobPage>),
     Poster(usize, u64, String, Option<Pixels>),
     QueuePoster(u64, String, Option<Pixels>),
     History(Result<JobPage>),
-    Progress(Job),
+    Progress(u64, Job),
     StreamClosed(u64),
 }
 
@@ -152,6 +152,7 @@ pub struct State {
     pub detail: Load<Detail>,
     pub inspections: Vec<Inspection>,
     pub active_inspection: Option<String>,
+    pub closing_inspection: Option<Inspection>,
     pub jobs: Load<JobPage>,
     pub queue_posters: Posters,
     pub queue_sortable: SortableState,
@@ -177,6 +178,7 @@ pub struct State {
     artwork_generation: u64,
     job_generation: u64,
     job_request: Option<JoinHandle<()>>,
+    stream_generation: u64,
     watched: Option<(u64, JoinHandle<()>)>,
     next_jobs: Instant,
     next_library: Instant,
@@ -204,6 +206,7 @@ impl State {
             detail: Load::default(),
             inspections: Vec::new(),
             active_inspection: None,
+            closing_inspection: None,
             jobs: Load::default(),
             queue_posters: Posters::default(),
             queue_sortable: SortableState::new().cancel_outside_bounds_x(24.0),
@@ -229,6 +232,7 @@ impl State {
             artwork_generation: 0,
             job_generation: 0,
             job_request: None,
+            stream_generation: 0,
             watched: None,
             next_jobs: Instant::now(),
             next_library: Instant::now(),
@@ -442,6 +446,7 @@ impl State {
         }
         self.inspections.clear();
         self.active_inspection = None;
+        self.closing_inspection = None;
     }
 
     pub fn close_active_inspection(&mut self) {
@@ -454,10 +459,13 @@ impl State {
         let Some(index) = self.inspections.iter().position(|info| info.key == key) else {
             return;
         };
-        if let Some(task) = self.inspections[index].request.take() {
+        let mut closed = self.inspections.remove(index);
+        if let Some(task) = closed.request.take() {
             task.abort();
         }
-        self.inspections.remove(index);
+        if self.inspections.is_empty() {
+            self.closing_inspection = Some(closed);
+        }
         if self.active_inspection.as_deref() == Some(key) {
             self.active_inspection = self
                 .inspections
@@ -474,6 +482,7 @@ impl State {
     }
 
     pub fn inspect(&mut self, label: String, side: Side, copy: FileCopy) {
+        self.closing_inspection = None;
         let key = format!("{side}:{}", copy.path);
         if let Some(info) = self.inspections.iter_mut().find(|info| info.key == key) {
             self.active_inspection = Some(key.clone());
@@ -763,6 +772,25 @@ impl State {
         }
     }
 
+    fn invalidate_job_request(&mut self) {
+        self.job_generation += 1;
+        if let Some(task) = self.job_request.take() {
+            task.abort();
+        }
+        self.jobs.pending = false;
+    }
+
+    pub fn refresh_jobs_on_wake(&mut self) {
+        self.invalidate_job_request();
+        if let Some((_, task)) = self.watched.take() {
+            task.abort();
+        }
+        // An in-flight queue action is allowed to finish. Its response will
+        // release queue_busy, then poll will fetch a new snapshot.
+        self.next_jobs = Instant::now();
+        self.refresh_jobs();
+    }
+
     pub fn queue_action(&mut self, action: JobAction) -> bool {
         if self.queue_busy || self.jobs.error.is_some() {
             return false;
@@ -777,10 +805,11 @@ impl State {
             }
             _ => None,
         };
+        let generation = self.job_generation + 1;
         if self
             .spawn_request(move |client| async move {
                 let result = client.job_action(&action).await;
-                Update::JobChange(result, client.jobs().await)
+                Update::JobChange(generation, result, client.jobs().await)
             })
             .is_some()
         {
@@ -789,11 +818,7 @@ impl State {
             self.queue_busy = true;
             self.queue_error = None;
             self.confirm_cancel = None;
-            self.job_generation += 1;
-            if let Some(task) = self.job_request.take() {
-                task.abort();
-            }
-            self.jobs.pending = false;
+            self.invalidate_job_request();
             return true;
         }
         false
@@ -858,16 +883,18 @@ impl State {
         let Some(waker) = self.waker.clone() else {
             return;
         };
+        let generation = self.stream_generation + 1;
         if let Some(task) = self.spawn_request(move |client| async move {
             let _ = client
                 .watch_job(id, |job| {
-                    if send.send(Update::Progress(job)).is_ok() {
+                    if send.send(Update::Progress(generation, job)).is_ok() {
                         waker();
                     }
                 })
                 .await;
-            Update::StreamClosed(id)
+            Update::StreamClosed(generation)
         }) {
+            self.stream_generation = generation;
             self.watched = Some((id, task));
         }
     }
@@ -951,20 +978,18 @@ impl State {
                             _ => {}
                         }
                     }
-                    self.jobs.finish(result);
-                    self.watch_active();
-                    self.load_queue_posters();
+                    self.apply_jobs(result);
                 }
-                Update::JobChange(result, snapshot) => {
+                Update::JobChange(generation, result, snapshot) => {
                     if self.pending_queue_order.take().is_some() {
                         tx.instant();
                     }
                     self.queue_busy = false;
                     self.queue_error = result.err();
-                    self.jobs.finish(snapshot);
-                    self.next_jobs = Instant::now() + Duration::from_secs(4);
-                    self.watch_active();
-                    self.load_queue_posters();
+                    if generation == self.job_generation {
+                        self.next_jobs = Instant::now() + Duration::from_secs(4);
+                        self.apply_jobs(snapshot);
+                    }
                 }
                 Update::Poster(index, generation, folder, pixels) => self.shelves[index]
                     .posters
@@ -976,7 +1001,9 @@ impl State {
                     self.history.finish(result);
                     self.load_queue_posters();
                 }
-                Update::Progress(job) => {
+                Update::Progress(generation, job)
+                    if self.watched.is_some() && generation == self.stream_generation =>
+                {
                     let finished = job.finished;
                     if let Some(existing) = self.jobs.value.as_mut().and_then(|page| {
                         page.jobs
@@ -993,12 +1020,7 @@ impl State {
                         }
                     }
                 }
-                Update::StreamClosed(id)
-                    if self
-                        .watched
-                        .as_ref()
-                        .is_some_and(|(watched, _)| *watched == id) =>
-                {
+                Update::StreamClosed(generation) if generation == self.stream_generation => {
                     self.watched = None;
                 }
                 _ => {}
@@ -1026,6 +1048,15 @@ impl State {
             changed |= preview.poll(tx);
         }
         changed
+    }
+
+    fn apply_jobs(&mut self, snapshot: Result<JobPage>) {
+        let loaded = snapshot.is_ok();
+        self.jobs.finish(snapshot);
+        if loaded {
+            self.watch_active();
+            self.load_queue_posters();
+        }
     }
 
     pub fn fixture(&mut self, queue: bool) {
@@ -1262,6 +1293,7 @@ mod tests {
         app.state
             .send
             .send(Update::JobChange(
+                app.state.job_generation,
                 Ok(()),
                 Ok(JobPage {
                     jobs,
@@ -1278,5 +1310,62 @@ mod tests {
             ["job-219", "job-220", "job-218"].map(|key| app.find(key).unwrap()),
             committed
         );
+    }
+
+    #[test]
+    fn wake_refreshes_immediately_and_ignores_pre_sleep_updates() {
+        let mut state = State::new();
+        state.fixture(false);
+        state.client = Some(Client::new("http://127.0.0.1:8080").unwrap());
+        // Drive the UI updates directly; this runtime doesn't run network tasks.
+        state.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        state.waker = Some(std::sync::Arc::new(|| {}));
+        state.next_library = Instant::now() + Duration::from_secs(60);
+
+        state.refresh_jobs();
+        state.watch_active();
+        let old_request = state.job_generation;
+        let old_stream = state.stream_generation;
+        let mut job = state.jobs.value.as_ref().unwrap().jobs[0].clone();
+
+        state.refresh_jobs_on_wake();
+        assert!(
+            state.jobs.pending,
+            "wake starts a fresh request without waiting"
+        );
+        assert!(state.watched.is_none(), "wake drops the old stream");
+        state
+            .send
+            .send(Update::Jobs(old_request, Err("stale".into())))
+            .unwrap();
+        state.poll(0.0, &mut Tx::default());
+        assert!(state.jobs.pending);
+        assert!(state.jobs.error.is_none());
+
+        job.percent = 60.0;
+        state
+            .send
+            .send(Update::Jobs(
+                state.job_generation,
+                Ok(JobPage {
+                    jobs: vec![job.clone()],
+                    next_before_id: None,
+                }),
+            ))
+            .unwrap();
+        state.poll(0.0, &mut Tx::default());
+        assert_eq!(state.watched.as_ref().map(|(id, _)| *id), Some(job.id));
+        assert_ne!(state.stream_generation, old_stream);
+
+        job.percent = 20.0;
+        state.send.send(Update::Progress(old_stream, job)).unwrap();
+        state.send.send(Update::StreamClosed(old_stream)).unwrap();
+        state.poll(0.0, &mut Tx::default());
+        assert!(state.watched.is_some());
+        assert_eq!(state.jobs.value.unwrap().jobs[0].percent, 60.0);
     }
 }
