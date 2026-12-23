@@ -311,7 +311,11 @@ pub struct Job {
     pub elapsed_seconds: f64,
     pub remaining_seconds: Option<f64>,
     pub speed: Option<String>,
+    #[serde(default)]
+    pub bytes: u64,
     pub transfer_bytes_per_second: Option<f64>,
+    #[serde(default)]
+    pub transfer_total_bytes: u64,
     #[serde(default)]
     pub can_pause: bool,
     #[serde(default)]

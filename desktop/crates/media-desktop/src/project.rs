@@ -467,6 +467,12 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
 }
 
 fn task_word(job: &Job) -> &'static str {
+    match job.transfer_phase.as_deref() {
+        Some("verifying") => return "verify",
+        Some("publishing") => return "publish",
+        Some("checking") => return "check",
+        _ => {}
+    }
     match job.media.as_ref().and_then(|media| media.kind.as_deref()) {
         Some("download") => "download",
         Some("transfer") => "upload",
@@ -884,7 +890,9 @@ mod tests {
             elapsed_seconds: 10.0,
             remaining_seconds: Some(70.0),
             speed: Some("1.5".into()),
+            bytes: 0,
             transfer_bytes_per_second: None,
+            transfer_total_bytes: 0,
             can_pause: false,
             cleaning_up: false,
             transfer_phase: None,

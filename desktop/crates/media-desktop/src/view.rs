@@ -10,7 +10,6 @@ use rune::{
 };
 
 use crate::icons;
-use crate::library::job_text;
 use crate::state::{Load, State, job_folder};
 
 pub fn theme() -> Theme {
@@ -372,11 +371,28 @@ fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirmi
     card
 }
 
+fn metric(label: &'static str, value: String) -> El {
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
+        .child(muted(label))
+        .child(
+            text(value)
+                .font(type_::TITLE)
+                .color(theme().text)
+                .truncate(),
+        )
+}
+
 fn job_row(s: &State, job: &Job) -> El {
     let percent = job.percent.clamp(0.0, 100.0);
     let title = s.job_title(job);
     let action = job_action(job);
-    let summary = job_summary(job);
+    let subtitle = match job.transfer_phase.as_deref().and_then(transfer_phase_label) {
+        Some(phase) => format!("{action} · {phase} · #{}", job.id),
+        None => format!("{action} · #{}", job.id),
+    };
     let kind = s.job_kind(job);
     let poster = job_folder(job).and_then(|folder| s.queue_posters.get(folder));
     let poster_el = el()
@@ -411,15 +427,20 @@ fn job_row(s: &State, job: &Job) -> El {
     } else {
         body(title.clone())
     };
+    let percent_color = if job.finished {
+        theme().text_secondary
+    } else {
+        tok::accent(0, true)
+    };
     let mut card = col()
         .key(format!("job-{}", job.id))
-        .gap(6.0)
-        .padding(9.0)
-        .radius(7.0)
+        .gap(9.0)
+        .padding(12.0)
+        .radius(8.0)
         .fill(theme().control_track)
         .child(
             row()
-                .gap(10.0)
+                .gap(12.0)
                 .items_center()
                 .min_w(0.0)
                 .child(poster_el)
@@ -427,26 +448,82 @@ fn job_row(s: &State, job: &Job) -> El {
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .gap(3.0)
+                        .gap(4.0)
                         .child(title_el)
-                        .child(muted(format!("{action} · #{}", job.id)))
-                        .child(muted(summary)),
+                        .child(muted(subtitle)),
+                )
+                .child(
+                    text(format!("{percent:.1}%"))
+                        .font(type_::TITLE)
+                        .color(percent_color),
                 ),
         );
-    if !job.finished && percent > 0.0 {
-        card = card.child(
-            row()
-                .h(4.0)
-                .w_full()
-                .radius(2.0)
-                .fill(theme().bg)
+    if !job.finished {
+        let mut bar = row().h(5.0).w_full().radius(3.0).fill(theme().bg);
+        if percent > 0.0 {
+            bar = bar
                 .child(
                     el().grow(percent as f32)
-                        .radius(2.0)
+                        .radius(3.0)
                         .fill(tok::accent(0, true)),
                 )
-                .child(el().grow((100.0 - percent) as f32)),
-        );
+                .child(el().grow((100.0 - percent) as f32));
+        }
+        card = card.child(bar);
+    }
+    let remaining = if job.finished {
+        "—".to_owned()
+    } else if let Some(seconds) = job.remaining_seconds.filter(|seconds| *seconds > 0.0) {
+        clock_text(seconds)
+    } else {
+        "—".to_owned()
+    };
+    let transfer = job
+        .media
+        .as_ref()
+        .and_then(|media| media.kind.as_deref())
+        .is_some_and(|kind| kind == "transfer" || kind == "download");
+    let (speed_label, speed_value) = if transfer {
+        (
+            "Rsync rate",
+            job.transfer_bytes_per_second
+                .filter(|rate| rate.is_finite() && *rate > 0.0)
+                .map_or_else(|| "—".into(), |rate| format!("{:.2} MB/s", rate / 1e6)),
+        )
+    } else {
+        (
+            "Speed",
+            job.speed
+                .as_deref()
+                .map(str::trim)
+                .filter(|speed| !speed.is_empty())
+                .map_or_else(
+                    || "—".into(),
+                    |speed| {
+                        if speed.ends_with('×') || speed.ends_with('x') {
+                            speed.to_owned()
+                        } else {
+                            format!("{speed}×")
+                        }
+                    },
+                ),
+        )
+    };
+    card = card.child(
+        row()
+            .w_full()
+            .gap(14.0)
+            .items_start()
+            .child(metric("Elapsed", clock_text(job.elapsed_seconds)))
+            .child(metric("Est. remaining", remaining))
+            .child(metric(speed_label, speed_value)),
+    );
+    if transfer && job.transfer_total_bytes > 0 {
+        card = card.child(muted(format!(
+            "{} of {}",
+            size(job.bytes.min(job.transfer_total_bytes)),
+            size(job.transfer_total_bytes)
+        )));
     }
     if let Some(error) = &job.error {
         card = card.child(body(error));
@@ -457,56 +534,32 @@ fn job_row(s: &State, job: &Job) -> El {
 pub fn job_action(job: &Job) -> String {
     match job.media.as_ref().and_then(|media| media.kind.as_deref()) {
         Some("download") => "Download from Jellyfin".into(),
-        Some("transfer") => "Upload to Jellyfin".into(),
+        Some("transfer") => "Send to Jellyfin".into(),
         Some("vmaf") => "VMAF test".into(),
         _ => job.label.split(" · ").next().unwrap_or("Job").to_owned(),
     }
 }
 
-pub fn job_summary(job: &Job) -> String {
-    let mut details = vec![job_text(job)];
-    if !job.finished
-        && let Some(seconds) = job.remaining_seconds.filter(|seconds| *seconds > 0.0)
-    {
-        details.push(format!("{} remaining", duration_text(seconds)));
-    } else if job.finished && job.elapsed_seconds > 0.0 {
-        details.push(format!("{} elapsed", duration_text(job.elapsed_seconds)));
+pub fn transfer_phase_label(phase: &str) -> Option<&'static str> {
+    match phase {
+        "checking" => Some("Checking destination"),
+        "starting" => Some("Starting rsync"),
+        "resuming" => Some("Resuming transfer"),
+        "verifying" => Some("Verifying checksum"),
+        "publishing" => Some("Publishing file"),
+        _ => None,
     }
-    if let Some(speed) = speed_text(job) {
-        details.push(format!("Speed {speed}"));
-    }
-    details.join(" · ")
 }
 
-pub fn duration_text(seconds: f64) -> String {
+fn clock_text(seconds: f64) -> String {
     let total = seconds.max(0.0).round() as u64;
     let hours = total / 3600;
     let minutes = total / 60 % 60;
     let secs = total % 60;
     if hours > 0 {
-        format!("{hours}h {minutes}m {secs}s")
-    } else if minutes > 0 {
-        format!("{minutes}m {secs}s")
+        format!("{hours}:{minutes:02}:{secs:02}")
     } else {
-        format!("{secs}s")
-    }
-}
-
-pub fn speed_text(job: &Job) -> Option<String> {
-    if let Some(rate) = job
-        .transfer_bytes_per_second
-        .filter(|rate| rate.is_finite() && *rate > 0.0)
-    {
-        return Some(format!("{:.1} MB/s", rate / 1e6));
-    }
-    let speed = job.speed.as_deref()?.trim();
-    if speed.is_empty() {
-        return None;
-    }
-    if speed.ends_with('×') || speed.ends_with('x') {
-        Some(speed.to_owned())
-    } else {
-        Some(format!("{speed}×"))
+        format!("{minutes:02}:{secs:02}")
     }
 }
 
@@ -606,9 +659,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remaining_time_uses_units_as_needed() {
-        assert_eq!(duration_text(9.0), "9s");
-        assert_eq!(duration_text(65.0), "1m 5s");
-        assert_eq!(duration_text(3725.0), "1h 2m 5s");
+    fn queue_time_shows_minutes_and_hours_as_needed() {
+        assert_eq!(clock_text(9.0), "00:09");
+        assert_eq!(clock_text(65.0), "01:05");
+        assert_eq!(clock_text(3725.0), "1:02:05");
+        assert_eq!(
+            transfer_phase_label("verifying"),
+            Some("Verifying checksum")
+        );
     }
 }
