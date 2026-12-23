@@ -1,11 +1,13 @@
 use media_client::{FileCopy, Job, Kind, Quality, Side, Stream, Tag, TitleFile, Tree};
 use rune::tok::{self, type_};
-use rune::{Color, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el, row, text};
+use rune::{
+    Align, Color, Curve, Easing, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el, row, text,
+};
 
 use crate::icons;
 use crate::library::{image, search_field, tree_name, version_tabs};
 use crate::player::Preview;
-use crate::state::{Inspection, Project, State};
+use crate::state::{Inspection, InspectorSection, Project, State, actions};
 use crate::view::{
     body, button, glyph, heading, icon_button, icon_text_button, interactive, job_ring,
     load_status, muted, size, theme,
@@ -107,13 +109,29 @@ fn page(s: &State, project: &Project) -> El {
             .child(
                 col()
                     .gap(4.0)
-                    .child(image(poster, (78.0, 117.0), "Poster"))
+                    .child(
+                        interactive(image(poster, (78.0, 117.0), "Poster"))
+                            .key("edit-poster")
+                            .role("button")
+                            .label("Choose poster artwork")
+                            .focusable(true)
+                            .on_press(|s: &mut State| s.open_artwork("poster"))
+                            .disabled(s.offline),
+                    )
                     .child(muted("Poster")),
             )
             .child(
                 col()
                     .gap(4.0)
-                    .child(image(project.thumb.as_ref(), (208.0, 117.0), "Thumb"))
+                    .child(
+                        interactive(image(project.thumb.as_ref(), (208.0, 117.0), "Thumb"))
+                            .key("edit-thumb")
+                            .role("button")
+                            .label("Choose thumbnail artwork")
+                            .focusable(true)
+                            .on_press(|s: &mut State| s.open_artwork("thumb"))
+                            .disabled(s.offline),
+                    )
                     .child(muted("Thumb")),
             ),
     );
@@ -388,6 +406,36 @@ fn file_row(s: &State, file: &TitleFile, local_error: bool, remote_error: bool) 
             row_header = row_header.child(muted("Checking copy…"));
         }
     }
+    let direction = s
+        .detail
+        .value
+        .as_ref()
+        .and_then(|detail| {
+            detail
+                .inventories
+                .iter()
+                .find(|inventory| inventory.tree == file.tree)
+        })
+        .and_then(|inventory| actions::transfer_side(s, file, inventory))
+        .filter(|_| {
+            s.detail.error.is_none()
+                && [Side::Local, Side::Remote]
+                    .into_iter()
+                    .all(|side| file_jobs(s, file, side).is_empty())
+        });
+    let arrow = direction.map(|side| {
+        let id = file.id.clone();
+        let (label, icon) = if side == Side::Local {
+            ("Upload to Jellyfin", &icons::ARROW_RIGHT)
+        } else {
+            ("Download from Jellyfin", &icons::ARROW_LEFT)
+        };
+        icon_button(format!("transfer-{id}"), label, icon, move |s| {
+            s.begin_transfer(&id)
+        })
+        .help(label)
+        .disabled(s.offline)
+    });
     let mut card = col()
         .key(file.id.clone())
         .w_full()
@@ -398,6 +446,7 @@ fn file_row(s: &State, file: &TitleFile, local_error: bool, remote_error: bool) 
             row()
                 .gap(10.0)
                 .child(location(s, file, &label, Side::Local, local_error))
+                .child(col().w(32.0).shrink_by(0.0).center().children(arrow))
                 .child(location(s, file, &label, Side::Remote, remote_error)),
         );
     if let Some(source) = &file.source {
@@ -479,7 +528,7 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
                 ),
         ));
     }
-    header = header.child(el().grow(1.0));
+    header = header.child(el().key("copy-header-spacer").grow(1.0));
     let mut body_col = col()
         .grow(1.0)
         .min_w(0.0)
@@ -493,9 +542,13 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
         .child(muted(size(copy.bytes)));
     if let Some(score) = primary_vmaf(copy) {
         let extra = copy.vmaf.len().saturating_sub(1);
-        let mut row = row().gap(6.0).items_center().child(vmaf_badge(score));
+        let mut row = row()
+            .key("copy-vmaf")
+            .gap(6.0)
+            .items_center()
+            .child(vmaf_badge(score));
         if extra > 0 {
-            row = row.child(muted(format!("+{extra} tests")));
+            row = row.child(muted(format!("+{extra} tests")).key("copy-extra-tests"));
         }
         body_col = body_col.child(row);
     }
@@ -511,6 +564,7 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
     if let Some(job) = active_job {
         card = card.child(
             col()
+                .key("copy-active-job")
                 .gap(2.0)
                 .items_center()
                 .child(job_ring(s, job, 28.0))
@@ -556,23 +610,84 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
         Tree::Compressed
     };
     let filename = info.copy.path.rsplit('/').next().unwrap_or(&info.copy.path);
+    let details = info.details.value.as_ref();
+    let probe = details.and_then(|details| details.probe.as_ref());
+    let format = probe.and_then(|probe| probe.format.as_ref());
+    let duration = format.and_then(|format| positive(format.duration.as_deref()));
+    let video = probe.and_then(|probe| {
+        probe
+            .streams
+            .iter()
+            .find(|stream| stream.codec_type == "video")
+    });
+    let mut badges = row()
+        .gap(6.0)
+        .flex_wrap()
+        .child(inspector_badge(info.side.to_string()))
+        .child(inspector_badge(tree_name(tree)));
+    if let Some(video) = video {
+        badges = badges.child(inspector_badge(codec(video)).key("video-codec"));
+    }
     let mut content = col()
         .key(format!("file-info-scroll-{}", info.key))
         .transition(Transition::none())
         .grow(1.0)
         .min_h(0.0)
-        .gap(7.0)
+        .px(16.0)
+        .py(12.0)
         .scroll(ScrollSpec::default())
         .child(
-            text(filename.to_owned())
-                .color(theme().text_secondary)
-                .wrap(),
-        )
-        .child(property("Size", size(info.copy.bytes)));
+            col()
+                .gap(6.0)
+                .pb(14.0)
+                .child(
+                    text(&info.label)
+                        .font(type_::TITLE)
+                        .color(theme().text)
+                        .wrap(),
+                )
+                .child(
+                    text(filename)
+                        .font(type_::BODY)
+                        .color(theme().text_secondary)
+                        .wrap(),
+                )
+                .child(badges),
+        );
+    let mut summary = col().child(numeric_property("Size", size(info.copy.bytes)));
+    let jobs = s
+        .detail
+        .value
+        .as_ref()
+        .and_then(|detail| {
+            detail.files.iter().find(|file| {
+                file.local
+                    .as_ref()
+                    .is_some_and(|copy| copy.path == info.copy.path)
+            })
+        })
+        .map_or_else(Vec::new, |file| file_jobs(s, file, Side::Local));
+    if info.side == Side::Local
+        && info.copy.is_video()
+        && !info.copy.read_only
+        && jobs.is_empty()
+        && info.copy.tag.as_ref().is_none_or(|tag| tag.role != "title")
+    {
+        let editing = s
+            .actions
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.file.path == info.copy.path);
+        summary = summary.child(if editing {
+            actions::tag_editor(s)
+        } else {
+            actions::tag_control(s, &info.copy)
+        });
+    }
     if info.copy.modified != 0
         && let Ok(date) = time::OffsetDateTime::from_unix_timestamp(info.copy.modified / 1000)
     {
-        content = content.child(property(
+        summary = summary.child(property(
             "Modified",
             date.format(time::macros::format_description!(
                 "[year]-[month]-[day] [hour]:[minute]:[second] UTC"
@@ -580,36 +695,23 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
             .unwrap_or_default(),
         ));
     }
-    if let Some(probe) = info
-        .details
-        .value
-        .as_ref()
-        .and_then(|details| details.probe.as_ref())
-    {
-        let video = probe
-            .streams
-            .iter()
-            .find(|stream| stream.codec_type == "video");
+    if let Some(probe) = probe {
         if let Some(resolution) = video.and_then(resolution) {
-            content = content.child(property("Resolution", resolution));
+            summary = summary.child(numeric_property("Resolution", resolution));
         }
-        if let Some(format) = &probe.format {
-            if let Some(duration) = positive(format.duration.as_deref()) {
-                let secs = duration as u64;
-                content = content.child(property(
-                    "Duration",
-                    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60),
-                ));
+        if let Some(format) = format {
+            if let Some(duration) = duration {
+                summary = summary.child(numeric_property("Duration", vmaf_clock(duration.floor())));
             }
             if let Some(rate) = bitrate(format.bit_rate.as_deref()) {
-                content = content.child(property("Overall bitrate", rate));
+                summary = summary.child(numeric_property("Overall bitrate", rate));
             }
             if let Some(name) = &format.format_name {
-                content = content.child(property("Container", name));
+                summary = summary.child(property("Container", name));
             }
         }
         if let Some(video) = video {
-            content = content.child(property("Video", codec(video)));
+            summary = summary.child(property("Video", codec(video)));
         }
         for (index, track) in probe
             .streams
@@ -618,50 +720,108 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
             .take(2)
             .enumerate()
         {
-            content = content.child(property(
+            summary = summary.child(property(
                 format!("Audio {}", index + 1),
                 stream_summary(track),
             ));
         }
     }
+    let file_size = size(info.copy.bytes);
+    let summary_hint = duration.map_or_else(
+        || file_size.clone(),
+        |duration| format!("{file_size} · {}", vmaf_clock(duration.floor())),
+    );
+    content = content.child(inspector_section(
+        info,
+        InspectorSection::Summary,
+        muted(summary_hint),
+        summary,
+    ));
     if !info.copy.vmaf.is_empty()
         || (info.side == Side::Local && tree == Tree::Compressed && info.copy.is_video())
     {
-        content = content.child(vmaf_section(&info.copy.vmaf));
+        let hint = primary_vmaf(&info.copy).map_or_else(
+            || muted("Not tested"),
+            |test| {
+                text(format!("{:.1}", test.score))
+                    .font(type_::LABEL.mono())
+                    .color(vmaf_tier(test.score).1)
+            },
+        );
+        let mut panel = vmaf_section(&info.copy.vmaf);
+        if info.side == Side::Local
+            && tree == Tree::Compressed
+            && info.copy.is_video()
+            && !info.copy.read_only
+        {
+            let incompatible = details
+                .and_then(|details| details.encoding.as_ref())
+                .is_some_and(|encoding| {
+                    encoding["Source"] == "dvd"
+                        || encoding["DetectCrop"] == true
+                        || encoding["Deinterlace"] == "ivtc"
+                });
+            if incompatible {
+                panel = panel.child(
+                    muted("VMAF requires an uncropped Blu-ray encode with matching cadence.")
+                        .key("vmaf-incompatible"),
+                );
+            } else if let Some(job) = jobs.iter().find(|job| task_word(job) == "vmaf") {
+                panel = panel.child(button(
+                    "vmaf-progress",
+                    crate::library::job_text(job),
+                    false,
+                    State::open_queue,
+                ));
+            } else if !jobs.is_empty() {
+                panel = panel.child(
+                    muted("Wait for this file’s active job to finish before testing.")
+                        .key("vmaf-file-busy"),
+                );
+            } else {
+                let copy = info.copy.clone();
+                panel = panel.child(
+                    button("start-vmaf", "Test…", false, move |s| {
+                        s.begin_vmaf(copy.clone())
+                    })
+                    .disabled(s.offline),
+                );
+            }
+        }
+        content = content.child(inspector_section(info, InspectorSection::Vmaf, hint, panel));
     }
     if info.copy.is_video() {
-        content = content.children(load_status(&info.details, "file information"));
-        if let Some(error) = info
-            .details
-            .value
-            .as_ref()
-            .and_then(|details| details.probe_error.as_deref())
-        {
-            content = content.child(text(error.to_owned()).color(theme().text).wrap());
-        }
         if tree == Tree::Compressed {
-            content = content.child(sample_controls(s, info));
+            content = content.child(inspector_section(
+                info,
+                InspectorSection::Sample,
+                muted(format!("{}% start", s.position)),
+                sample_controls(s, info),
+            ));
         }
-        content = content.child(heading("Stream details"));
-        if let Some(probe) = info
-            .details
-            .value
-            .as_ref()
-            .and_then(|details| details.probe.as_ref())
-        {
+        let mut streams = col().gap(8.0).children(
+            load_status(&info.details, "file information").map(|status| status.key("probe-status")),
+        );
+        let probe_error = details.and_then(|details| details.probe_error.as_deref());
+        if let Some(error) = probe_error {
+            streams = streams.child(text(error).key("probe-error").color(theme().text).wrap());
+        }
+        if let Some(probe) = probe {
             for stream in &probe.streams {
-                content = content.child(
+                streams = streams.child(
                     col()
-                        .padding(8.0)
-                        .gap(4.0)
-                        .radius(6.0)
-                        .fill(theme().bg)
-                        .child(body(format!(
-                            "#{} · {} · {}",
-                            stream.index,
-                            stream.codec_type,
-                            codec(stream)
-                        )))
+                        .key(format!("stream-{}", stream.index))
+                        .gap(3.0)
+                        .child(inspector_rule())
+                        .child(
+                            row()
+                                .pt(4.0)
+                                .items_center()
+                                .gap(8.0)
+                                .child(body(&stream.codec_type).grow(1.0))
+                                .child(body(codec(stream)))
+                                .child(muted(format!("#{}", stream.index))),
+                        )
                         .child(
                             text(stream_summary(stream))
                                 .color(theme().text_secondary)
@@ -671,7 +831,7 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
             }
         }
         if !info.details.pending {
-            content = content.child(row().child(icon_text_button(
+            streams = streams.child(row().key("probe-controls").child(icon_text_button(
                 "probe",
                 if info.side == Side::Remote {
                     "Run ffprobe on server"
@@ -683,26 +843,53 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
                 |s| s.reload_active_inspection(true),
             )));
         }
-        if let Some(encoding) = info
-            .details
-            .value
-            .as_ref()
+        let stream_hint = if info.details.error.is_some() || probe_error.is_some() {
+            "Probe failed".into()
+        } else if info.details.pending {
+            "Loading…".into()
+        } else {
+            probe.map_or_else(
+                || "Not probed".into(),
+                |probe| format!("{} streams", probe.streams.len()),
+            )
+        };
+        content = content.child(inspector_section(
+            info,
+            InspectorSection::Streams,
+            muted(stream_hint),
+            streams,
+        ));
+        if let Some(encoding) = details
             .and_then(|details| details.encoding.as_ref())
             .and_then(|encoding| encoding.as_object())
+            .filter(|encoding| encoding.values().any(|value| !value.is_null()))
         {
-            content = content.child(heading("Compression settings")).children(
-                encoding
-                    .iter()
-                    .filter(|(_, value)| !value.is_null())
-                    .map(|(key, value)| {
+            let hint = encoding
+                .get("CRF")
+                .and_then(|value| value.as_i64())
+                .map(|crf| format!("CRF {crf}"))
+                .or_else(|| {
+                    encoding
+                        .get("RateControl")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            content = content.child(inspector_section(
+                info,
+                InspectorSection::Compression,
+                muted(hint),
+                col().children(encoding.iter().filter(|(_, value)| !value.is_null()).map(
+                    |(key, value)| {
                         property(
                             key,
                             value
                                 .as_str()
                                 .map_or_else(|| value.to_string(), str::to_owned),
                         )
-                    }),
-            );
+                    },
+                )),
+            ));
         }
     }
     col()
@@ -714,21 +901,16 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
         .shrink_by(0.0)
         .h_full()
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(10.0)
-        .fill(theme().control_track)
         .child({
-            let count = tabs.len() as f32;
-            let width = if tabs.len() == 1 {
-                300.0
-            } else {
-                ((338.0 - 4.0 * (count - 1.0)) / count).max(150.0)
-            };
+            let width = if tabs.len() == 1 { 300.0 } else { 178.0 };
             row()
                 .key("inspection-tabs")
+                .role("tablist")
+                .label("Inspected files")
                 .w_full()
                 .gap(4.0)
+                .corners([8.0, 8.0, 0.0, 0.0])
+                .fill(theme().bg)
                 .scroll_x()
                 .children(
                     tabs.iter()
@@ -736,25 +918,91 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
                 )
         })
         .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .child(muted(format!("{} · {}", info.side, tree_name(tree))))
-                        .child(heading(&info.label)),
-                )
-                .child(icon_button(
-                    "close-file-info",
-                    "Close file information",
-                    &icons::CLOSE,
-                    State::close_active_inspection,
-                )),
+            col()
+                .key("inspection-body")
+                .role("tabpanel")
+                .label(format!("{} · {}", info.side, info.label))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .corners([0.0, 0.0, 10.0, 10.0])
+                .fill(theme().control_track)
+                .child(content),
         )
-        .child(content)
+}
+
+fn inspector_rule() -> El {
+    el().w_full()
+        .h(1.0)
+        .fill(Color::WHITE.alpha(0.09))
+        .a11y_hidden()
+}
+
+fn inspector_badge(label: impl Into<String>) -> El {
+    el().px(7.0)
+        .py(3.0)
+        .radius(5.0)
+        .fill(Color::WHITE.alpha(0.06))
+        .child(muted(label))
+}
+
+fn inspector_section(info: &Inspection, section: InspectorSection, hint: El, content: El) -> El {
+    use InspectorSection::*;
+    let (key, label, icon) = match section {
+        Summary => ("summary", "Summary", &icons::DOCUMENT),
+        Vmaf => ("vmaf", "VMAF", &icons::ACTIVITY),
+        Sample => ("sample", "Sample Video", &icons::PLAY),
+        Streams => ("streams", "Stream Details", &icons::LAYERS),
+        Compression => ("compression", "Compression Settings", &icons::SLIDERS),
+    };
+    let open = info.section_open(section);
+    let trigger_key = format!("inspector-{key}");
+    let content_key = format!("inspector-{key}-content");
+    let content = col()
+        .key(content_key.clone())
+        .role("region")
+        .labelled_by(trigger_key.clone())
+        .w_full()
+        .shrink_by(0.0)
+        .animated_height_auto(open, Curve::tween(0.16, Easing::EASE_OUT))
+        .child(col().pb(12.0).child(content));
+    col()
+        .key(key)
+        .shrink_by(0.0)
+        .child(inspector_rule())
+        .child(
+            el().role("heading").level(3).child(interactive(
+                row()
+                    .key(trigger_key)
+                    .w_full()
+                    .h(38.0)
+                    .items_center()
+                    .gap(7.0)
+                    .radius(5.0)
+                    .role("button")
+                    .label(label)
+                    .expanded(open)
+                    .controls(content_key)
+                    .focusable(true)
+                    .on_press(move |s: &mut State| s.toggle_inspection_section(section))
+                    .child(
+                        glyph(
+                            if open {
+                                &icons::CHEVRON_DOWN
+                            } else {
+                                &icons::CHEVRON_RIGHT
+                            },
+                            13.0,
+                            theme().text_secondary,
+                        )
+                        .a11y_hidden(),
+                    )
+                    .child(glyph(icon, 15.0, theme().text_secondary).a11y_hidden())
+                    .child(body(label).grow(1.0).min_w(0.0))
+                    .child(hint),
+            )),
+        )
+        .child(if open { content } else { content.inert() })
 }
 
 fn inspection_tab(tab: &Inspection, width: f32, selected: bool) -> El {
@@ -771,24 +1019,26 @@ fn inspection_tab(tab: &Inspection, width: f32, selected: bool) -> El {
         .key(format!("inspection-{}", tab.key))
         .transition(Transition::none())
         .w(width)
+        .shrink_by(0.0)
         .gap(2.0)
         .items_center()
-        .radius(6.0)
+        .corners([8.0, 8.0, 0.0, 0.0])
         .fill(if selected {
-            tok::accent(0, true).alpha(0.30)
+            theme().control_track
         } else {
-            theme().bg
+            Color::BLACK.alpha(0.28)
         })
         .child(interactive(
             el().key(tab_id)
                 .role("tab")
                 .label(label.clone())
+                .controls("inspection-body")
                 .a11y_selected(selected)
                 .focusable(true)
                 .grow(1.0)
                 .min_w(0.0)
                 .px(8.0)
-                .h(30.0)
+                .h(36.0)
                 .items_center()
                 .on_press(move |s: &mut State| s.select_inspection(key.clone()))
                 .child(body(label)),
@@ -871,47 +1121,60 @@ fn basename(path: &str) -> &str {
 }
 
 fn vmaf_section(tests: &[Quality]) -> El {
-    let mut section = col()
-        .w_full()
-        .gap(8.0)
-        .padding(10.0)
-        .radius(8.0)
-        .fill(theme().bg)
-        .child(body("VMAF quality"));
+    let mut section = col().w_full().gap(10.0);
     if tests.is_empty() {
-        return section.child(muted("Not tested"));
+        return section.child(muted("Not tested").key("vmaf-empty"));
     }
     let mut sorted: Vec<&Quality> = tests.iter().collect();
     sorted.sort_by(|a, b| b.full.cmp(&a.full).then(b.tested.cmp(&a.tested)));
-    for (index, test) in sorted.into_iter().enumerate() {
+    for test in sorted {
         let (tier, color) = vmaf_tier(test.score);
         let mut item = col()
-            .key(format!("vmaf-{index}"))
+            .key(if test.full {
+                "vmaf-full-result"
+            } else {
+                "vmaf-sample-result"
+            })
             .w_full()
             .gap(4.0)
-            .padding(8.0)
-            .radius(6.0)
-            .fill(theme().control_track)
+            .child(inspector_rule())
             .child(
                 row()
                     .w_full()
+                    .pt(4.0)
                     .items_center()
                     .gap(8.0)
                     .child(
                         text(format!("{:.2}", test.score))
-                            .font(type_::TITLE)
+                            .font(type_::TITLE.mono())
                             .color(color),
                     )
                     .child(text(tier).font(type_::LABEL).color(color))
                     .child(el().grow(1.0))
                     .child(muted(if test.full { "Full title" } else { "Sample" })),
+            )
+            .child(
+                el().w_full()
+                    .h(3.0)
+                    .radius(1.5)
+                    .fill(Color::WHITE.alpha(0.09))
+                    .a11y_hidden()
+                    .child(
+                        el().w_frac((test.score / 100.0).clamp(0.0, 1.0) as f32)
+                            .h_full()
+                            .radius(1.5)
+                            .fill(color),
+                    ),
             );
         if !test.full && test.duration > 0.0 {
-            item = item.child(muted(format!(
-                "Sample range {}–{}",
-                vmaf_clock(test.start),
-                vmaf_clock(test.start + test.duration)
-            )));
+            item = item.child(
+                muted(format!(
+                    "Sample range {}–{}",
+                    vmaf_clock(test.start),
+                    vmaf_clock(test.start + test.duration)
+                ))
+                .key("vmaf-range"),
+            );
         }
         let mut meta = Vec::new();
         if test.width > 0 && test.height > 0 {
@@ -927,22 +1190,31 @@ fn vmaf_section(tests: &[Quality]) -> El {
             meta.push(test.model.clone());
         }
         if !meta.is_empty() {
-            item = item.child(text(meta.join(" · ")).color(theme().text_secondary).wrap());
+            item = item.child(
+                text(meta.join(" · "))
+                    .key("vmaf-metadata")
+                    .color(theme().text_secondary)
+                    .wrap(),
+            );
         }
         if test.tested > 0
             && let Ok(date) = time::OffsetDateTime::from_unix_timestamp(test.tested / 1000)
         {
-            item = item.child(muted(format!(
-                "Tested {} UTC",
-                date.format(time::macros::format_description!(
-                    "[year]-[month]-[day] [hour]:[minute]"
+            item = item.child(
+                muted(format!(
+                    "Tested {} UTC",
+                    date.format(time::macros::format_description!(
+                        "[year]-[month]-[day] [hour]:[minute]"
+                    ))
+                    .unwrap_or_default()
                 ))
-                .unwrap_or_default()
-            )));
+                .key("vmaf-tested"),
+            );
         }
         if !test.raw.is_empty() {
             item = item.child(
                 text(format!("Raw: {}", basename(&test.raw)))
+                    .key("vmaf-raw")
                     .color(theme().text_secondary)
                     .wrap(),
             );
@@ -950,6 +1222,7 @@ fn vmaf_section(tests: &[Quality]) -> El {
         if !test.output.is_empty() {
             item = item.child(
                 text(format!("Output: {}", basename(&test.output)))
+                    .key("vmaf-output")
                     .color(theme().text_secondary)
                     .wrap(),
             );
@@ -960,16 +1233,37 @@ fn vmaf_section(tests: &[Quality]) -> El {
 }
 
 fn property(label: impl Into<String>, value: impl Into<String>) -> El {
+    inspector_property(label, value, type_::BODY)
+}
+
+fn numeric_property(label: impl Into<String>, value: impl Into<String>) -> El {
+    inspector_property(label, value, type_::BODY.mono())
+}
+
+fn inspector_property(
+    label: impl Into<String>,
+    value: impl Into<String>,
+    font: rune::TextStyle,
+) -> El {
+    let label = label.into();
     row()
+        .key(format!("property-{label}"))
         .w_full()
         .items_start()
         .gap(12.0)
         .py(3.0)
-        .child(muted(label).w(112.0))
+        .child(
+            text(label)
+                .font(type_::LABEL)
+                .color(theme().text_secondary)
+                .w(112.0)
+                .wrap(),
+        )
         .child(
             text(value.into())
-                .font(type_::BODY)
+                .font(font)
                 .color(theme().text)
+                .align(Align::End)
                 .wrap()
                 .grow(1.0)
                 .min_w(0.0),
@@ -1040,6 +1334,7 @@ fn sample_controls(s: &State, info: &Inspection) -> El {
         .child(
             row()
                 .gap(4.0)
+                .flex_wrap()
                 .children([0, 10, 25, 50, 75, 90].into_iter().map(|position| {
                     button(
                         format!("sample-{position}"),
@@ -1125,6 +1420,8 @@ mod tests {
                 browse_path: browse.map(str::to_owned),
             }),
             encode_pass: None,
+            queued_at: None,
+            ended_at: None,
         }
     }
 

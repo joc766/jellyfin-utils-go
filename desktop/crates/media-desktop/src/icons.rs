@@ -36,6 +36,18 @@ pub static ARROW_LEFT: Icon = Icon {
     body: r#"<path d="M19 12H5m6-6-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static ARROW_RIGHT: Icon = Icon {
+    name: "mm-arrow-right",
+    view: 24.0,
+    body: r#"<path d="M5 12h14m-6-6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static PENCIL: Icon = Icon {
+    name: "mm-pencil",
+    view: 24.0,
+    body: r#"<path d="m14 6 4 4M5 19l4-.8L20 7l-4-4L5 14l-1 5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static SEARCH: Icon = Icon {
     name: "mm-search",
     view: 24.0,
@@ -46,6 +58,36 @@ pub static CHEVRON_RIGHT: Icon = Icon {
     name: "mm-chevron-right",
     view: 24.0,
     body: r#"<path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static CHEVRON_DOWN: Icon = Icon {
+    name: "mm-chevron-down",
+    view: 24.0,
+    body: r#"<path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static DOCUMENT: Icon = Icon {
+    name: "mm-document",
+    view: 24.0,
+    body: r#"<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static LAYERS: Icon = Icon {
+    name: "mm-layers",
+    view: 24.0,
+    body: r#"<path d="m3 7 9-4 9 4-9 4-9-4Zm0 5 9 4 9-4M3 17l9 4 9-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static CLOCK: Icon = Icon {
+    name: "mm-clock",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static SLIDERS: Icon = Icon {
+    name: "mm-sliders",
+    view: 24.0,
+    body: r#"<path d="M4 6h6m4 0h6M4 12h11m4 0h1M4 18h2m4 0h10M10 3v6m5 0v6m-9 0v6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
 };
 
 pub static ARROW_UP: Icon = Icon {

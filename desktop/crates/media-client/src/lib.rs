@@ -6,6 +6,7 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 pub use reqwest::Url;
 use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 
 pub const DEFAULT_SERVER: &str = "http://jacks-mac-mini:8080";
 pub type Result<T> = std::result::Result<T, String>;
@@ -18,7 +19,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn wire(self) -> &'static str {
+    pub fn wire(self) -> &'static str {
         match self {
             Self::Movie => "movie",
             Self::Tv => "tv",
@@ -56,6 +57,15 @@ impl fmt::Display for Side {
 pub enum Tree {
     Raw,
     Compressed,
+}
+
+impl Tree {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Compressed => "compressed",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -191,7 +201,7 @@ pub struct Detail {
     pub files: Vec<TitleFile>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Inventory {
     pub tree: Tree,
@@ -201,6 +211,7 @@ pub struct Inventory {
     pub remote_folder: String,
     pub local_error: Option<String>,
     pub remote_error: Option<String>,
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -345,6 +356,58 @@ pub struct Job {
     pub transfer_phase: Option<String>,
     pub media: Option<JobMedia>,
     pub encode_pass: Option<u8>,
+    pub queued_at: Option<i64>,
+    pub ended_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Submission {
+    pub job_ids: Vec<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct RenamedFile {
+    pub path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct OmdbMatch {
+    pub title: String,
+    pub year: String,
+    #[serde(rename = "imdbID")]
+    pub imdb: String,
+    pub poster: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct GalleryImage {
+    #[serde(rename = "file_path")]
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ArtworkSelection {
+    pub poster: String,
+    pub thumb: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ArtworkUpload {
+    #[serde(default)]
+    pub uploaded: bool,
+    #[serde(default)]
+    pub destination: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub replace: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -434,6 +497,239 @@ impl Client {
         .await
     }
 
+    pub async fn compare_title(&self, kind: Kind, folder: &str) -> Result<Detail> {
+        self.get(
+            "library/title",
+            &[
+                ("kind", kind.wire()),
+                ("folder", folder),
+                ("compareCopies", "true"),
+            ],
+        )
+        .await
+    }
+
+    async fn post(
+        &self,
+        route: &str,
+        query: &[(&str, &str)],
+        data: Value,
+        write: bool,
+    ) -> Result<reqwest::Response> {
+        let response = self
+            .http
+            .post(self.url(route, query))
+            .json(&data)
+            .timeout(Duration::from_secs(35))
+            .send()
+            .await
+            .map_err(|e| {
+                if write {
+                    format!(
+                        "Outcome unknown. Refresh before trying again: {}",
+                        e.without_url()
+                    )
+                } else {
+                    e.without_url().to_string()
+                }
+            })?;
+        if write && response.status().is_server_error() {
+            return Err(format!(
+                "Outcome unknown. Refresh before trying again ({}).",
+                response.status()
+            ));
+        }
+        checked(response).await
+    }
+
+    async fn submit(&self, route: &str, data: Value) -> Result<Submission> {
+        let result: Submission = self
+            .post(route, &[], data, true)
+            .await?
+            .json()
+            .await
+            .map_err(|e| format!("Outcome unknown. Check the queue: {}", e.without_url()))?;
+        if result.job_ids.is_empty() {
+            return Err("Outcome unknown. Check the queue for the submitted job.".into());
+        }
+        Ok(result)
+    }
+
+    pub async fn edit_version(&self, file: &FileCopy, tag: &str) -> Result<RenamedFile> {
+        self.post(
+            "library/version-tag",
+            &[],
+            json!({
+                "path": file.path, "revision": file.revision, "tag": tag
+            }),
+            true,
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|e| format!("Outcome unknown. Refresh the title: {}", e.without_url()))
+    }
+
+    pub async fn upload(
+        &self,
+        kind: Kind,
+        inventory: &Inventory,
+        file: &FileCopy,
+        destination: &str,
+        replacement: Option<&FileCopy>,
+    ) -> Result<Submission> {
+        let fingerprint = inventory
+            .fingerprint
+            .as_deref()
+            .ok_or("Refresh the file comparison before uploading")?;
+        self.submit(
+            "movies/transfer",
+            json!({
+                "folder": inventory.local_folder, "remoteFolder": inventory.remote_folder,
+                "library": kind.wire(), "tree": inventory.tree.wire(), "fingerprint": fingerprint,
+                "files": [{
+                    "name": file.name, "destinationName": destination,
+                    "replaceRevision": replacement.map(|copy| copy.revision.as_str()).unwrap_or("")
+                }]
+            }),
+        )
+        .await
+    }
+
+    pub async fn download(&self, file: &FileCopy, destination: &str) -> Result<Submission> {
+        self.submit(
+            "remote/download",
+            json!({
+                "path": file.path, "revision": file.revision, "localPath": destination
+            }),
+        )
+        .await
+    }
+
+    pub async fn test_vmaf(
+        &self,
+        raw: &FileCopy,
+        output: &FileCopy,
+        full: bool,
+    ) -> Result<Submission> {
+        self.submit(
+            "vmaf",
+            json!({
+                "raw": raw.path, "rawRevision": raw.revision,
+                "output": output.path, "outputRevision": output.revision, "full": full
+            }),
+        )
+        .await
+    }
+
+    pub async fn omdb_search(&self, kind: Kind, query: &str) -> Result<Vec<OmdbMatch>> {
+        self.post(
+            "omdb/search",
+            &[],
+            json!({"query": query, "type": omdb_kind(kind)}),
+            false,
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|e| e.without_url().to_string())
+    }
+
+    pub async fn tmdb_gallery(
+        &self,
+        kind: Kind,
+        imdb: &str,
+        art: &str,
+    ) -> Result<Vec<GalleryImage>> {
+        self.get(
+            "tmdb/gallery",
+            &[("kind", kind.wire()), ("imdb", imdb), ("art", art)],
+        )
+        .await
+    }
+
+    pub async fn artwork_selection(&self, imdb: &str) -> Result<ArtworkSelection> {
+        self.get("tmdb/selection", &[("imdb", imdb)]).await
+    }
+
+    pub fn saved_artwork_urls(&self, imdb: &str, art: &str, path: Option<&str>) -> Vec<Url> {
+        let mut urls = vec![self.url("library/poster", &[("imdb", imdb), ("art", art)])];
+        if art == "poster" {
+            urls.push(self.url("library/poster", &[("imdb", imdb)]));
+        }
+        if let Some(path) = path {
+            urls.push(self.url(
+                "tmdb/artwork",
+                &[("imdb", imdb), ("art", art), ("path", path)],
+            ));
+        }
+        urls
+    }
+
+    pub fn gallery_image(&self, art: &str, path: &str) -> Url {
+        self.url("tmdb/thumbnail", &[("art", art), ("path", path)])
+    }
+
+    pub async fn save_artwork(
+        &self,
+        kind: Kind,
+        imdb: &str,
+        art: &str,
+        path: Option<&str>,
+    ) -> Result<()> {
+        match path {
+            Some(path) => {
+                self.post(
+                    "tmdb/gallery",
+                    &[("kind", kind.wire()), ("imdb", imdb), ("art", art)],
+                    json!({"path": path}),
+                    true,
+                )
+                .await?
+            }
+            None => {
+                self.post(
+                    "library/poster",
+                    &[],
+                    json!({"imdb": imdb, "kind": omdb_kind(kind), "art": art}),
+                    true,
+                )
+                .await?
+            }
+        };
+        Ok(())
+    }
+
+    pub async fn artwork_status(
+        &self,
+        kind: Kind,
+        folder: &str,
+        art: &str,
+    ) -> Result<ArtworkUpload> {
+        self.get(
+            "library/poster-status",
+            &[("kind", kind.wire()), ("folder", folder), ("art", art)],
+        )
+        .await
+    }
+
+    pub async fn upload_artwork(
+        &self,
+        kind: Kind,
+        folder: &str,
+        art: &str,
+        status: &ArtworkUpload,
+    ) -> Result<Submission> {
+        self.submit(
+            "library/poster-upload",
+            json!({
+                "kind": kind.wire(), "folder": folder, "art": art,
+                "fingerprint": status.fingerprint, "replace": status.replace
+            }),
+        )
+        .await
+    }
+
     pub async fn movies(&self) -> Result<Catalog> {
         self.get("movies", &[]).await
     }
@@ -480,6 +776,10 @@ impl Client {
 
     pub async fn jobs(&self) -> Result<JobPage> {
         self.get("jobs", &[]).await
+    }
+
+    pub async fn job(&self, id: u64) -> Result<Job> {
+        self.get(&format!("jobs/{id}"), &[]).await
     }
 
     pub async fn history(&self, before: Option<u64>) -> Result<JobPage> {
@@ -631,16 +931,25 @@ impl Client {
     }
 }
 
+fn omdb_kind(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Movie => "movie",
+        Kind::Tv => "series",
+    }
+}
+
 async fn checked(response: reqwest::Response) -> Result<reqwest::Response> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
     }
-    let message = response
-        .json::<serde_json::Value>()
-        .await
-        .ok()
-        .and_then(|body| body["error"]["message"].as_str().map(str::to_owned));
+    let message = response.text().await.ok().and_then(|body| {
+        if let Ok(value) = serde_json::from_str::<Value>(&body) {
+            return value["error"]["message"].as_str().map(str::to_owned);
+        }
+        let body = body.trim();
+        (!body.is_empty() && !body.starts_with('<')).then(|| body.chars().take(500).collect())
+    });
     Err(message.map_or_else(
         || status.to_string(),
         |message| format!("{status}: {message}"),

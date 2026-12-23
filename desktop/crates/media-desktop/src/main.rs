@@ -36,7 +36,14 @@ fn main() {
                         remote,
                     );
                 }
-                if let Some(local) = local {
+                if let Some(mut local) = local {
+                    local.vmaf = vec![media_client::Quality {
+                        score: 96.4,
+                        full: true,
+                        width: 1920,
+                        height: 1080,
+                        ..Default::default()
+                    }];
                     state.inspect(
                         "Main feature · CRF 18".into(),
                         media_client::Side::Local,
@@ -80,7 +87,7 @@ fn fixture_details() -> media_client::FileInfo {
     FileInfo {
         revision: String::new(),
         probe_error: None,
-        encoding: None,
+        encoding: Some([("CRF", 18), ("Height", 1080)].into_iter().collect()),
         probe: Some(Probe {
             format: Some(Format {
                 format_name: Some("mov,mp4,m4a,3gp,3g2,mj2".into()),
@@ -163,6 +170,165 @@ mod tests {
     }
 
     #[test]
+    fn transfer_arrows_follow_the_comparison_and_open_a_review() {
+        let mut state = State::new();
+        state.fixture_project();
+        // Enable controls without setting up an HTTP client.
+        state.offline = false;
+        state.jobs.value.as_mut().unwrap().jobs.clear();
+        let file = &mut state.detail.value.as_mut().unwrap().files[0];
+        let remote = file.remote.take().unwrap();
+        let mut app = Runtime::new(state, view::app, (960.0, 700.0), Env::new(true, 1.0));
+        app.frame(0.0);
+        let arrow = "transfer-compressed/example";
+        let label = |app: &Runtime<State>| {
+            app.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(arrow))
+                .and_then(|element| element.label)
+        };
+        assert_eq!(label(&app).as_deref(), Some("Upload to Jellyfin"));
+        click(&mut app, arrow);
+        assert!(app.find("upload-name").is_some());
+        app.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        app.frame(1.0 / 60.0);
+        assert!(app.find("upload-name").is_none());
+
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        state.jobs.value.as_mut().unwrap().jobs.clear();
+        let file = &mut state.detail.value.as_mut().unwrap().files[0];
+        file.local = None;
+        file.remote = Some(remote);
+        let mut app = Runtime::new(state, view::app, (960.0, 700.0), Env::new(true, 1.0));
+        app.frame(0.0);
+        assert_eq!(label(&app).as_deref(), Some("Download from Jellyfin"));
+        click(&mut app, arrow);
+        assert!(app.find("submit-action").is_some());
+    }
+
+    #[test]
+    fn a_newer_local_copy_requires_explicit_replacement_review() {
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        state.jobs.value.as_mut().unwrap().jobs.clear();
+        let file = &mut state.detail.value.as_mut().unwrap().files[0];
+        file.local.as_mut().unwrap().modified = 2000;
+        let remote = file.remote.as_mut().unwrap();
+        remote.name = remote.path.rsplit('/').next().unwrap().to_owned();
+        remote.modified = 1000;
+        file.check = Some(media_client::CopyCheck {
+            verified: false,
+            checking: false,
+        });
+        let mut app = Runtime::new(state, view::app, (960.0, 700.0), Env::new(true, 1.0));
+        app.frame(0.0);
+        click(&mut app, "transfer-compressed/example");
+        let disabled = |app: &Runtime<State>| {
+            app.elements()
+                .into_iter()
+                .find(|node| node.key.as_deref() == Some("submit-action"))
+                .unwrap()
+                .disabled
+        };
+        assert!(disabled(&app));
+        click(&mut app, "replace-remote");
+        assert!(!disabled(&app));
+    }
+
+    #[test]
+    fn escape_discards_the_inline_version_tag_draft() {
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        let mut app = Runtime::new(state, view::app, (1000.0, 760.0), Env::new(true, 1.0));
+        app.enable_key_warnings();
+        app.frame(0.0);
+        click(&mut app, "info-local");
+        app.settle_all();
+        app.frame(0.0);
+        let inspection = app.state.active_inspection().unwrap();
+        use state::InspectorSection::{Compression, Sample, Streams, Summary, Vmaf};
+        assert!(inspection.section_open(Summary));
+        for section in [Sample, Vmaf, Streams, Compression] {
+            assert!(!inspection.section_open(section));
+        }
+        click(&mut app, "edit-version");
+        app.state.inspections[0].details.value = Some(fixture_details());
+        app.invalidate();
+        app.frame(1.0 / 60.0);
+        assert!(app.find("property-Resolution").is_some());
+        assert!(
+            app.key_warnings().unwrap().is_empty(),
+            "{:?}",
+            app.key_warnings()
+        );
+        assert!(
+            app.elements().iter().any(|element| {
+                element.key.as_deref() == Some("version-tag") && element.focused
+            })
+        );
+        app.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        app.frame(1.0 / 60.0);
+        assert!(app.state.actions.edit.is_none());
+        assert!(app.state.active_inspection().is_some());
+        assert!(
+            app.key_warnings().unwrap().is_empty(),
+            "{:?}",
+            app.key_warnings()
+        );
+    }
+
+    #[test]
+    fn history_cards_show_timing_without_progress_and_filters_apply_on_confirmation() {
+        let mut state = State::new();
+        state.fixture(true);
+        state.history_open = true;
+        let mut job = state.jobs.value.as_ref().unwrap().jobs[0].clone();
+        job.status = "completed".into();
+        job.finished = true;
+        job.percent = 100.0;
+        job.queued_at = Some(1_797_970_000_000);
+        job.ended_at = Some(1_797_974_000_000);
+        state.history.value = Some(media_client::JobPage {
+            jobs: vec![job],
+            next_before_id: None,
+        });
+        let mut app = Runtime::new(state, view::app, (960.0, 700.0), Env::new(true, 1.0));
+        app.frame(0.0);
+        assert!(app.find("job-217").is_some());
+        assert!(app.find("history-outcome-failed").is_none());
+        assert!(
+            app.elements()
+                .iter()
+                .any(|node| node.text.as_deref().is_some_and(|text| {
+                    text.contains("#217 · Completed")
+                        && text.contains("Duration")
+                        && text.contains("Finished")
+                }))
+        );
+        assert!(
+            !app.elements()
+                .iter()
+                .any(|node| matches!(node.text.as_deref(), Some("100.0%" | "Est. remaining")))
+        );
+        click(&mut app, "history-filters");
+        click(&mut app, "history-outcome-failed");
+        assert_eq!(app.state.history_filters.outcome, "");
+        click(&mut app, "history-filters-apply");
+        assert_eq!(app.state.history_filters.outcome, "failed");
+        assert!(app.find("job-217").is_none());
+    }
+
+    #[test]
     fn bottom_bar_opens_the_queue_for_a_running_job() {
         let mut app = demo(false);
         assert!(app.find("current-job-bar").is_some());
@@ -208,6 +374,59 @@ mod tests {
     }
 
     #[test]
+    fn library_marks_running_transfer_on_the_local_card() {
+        let mut state = State::new();
+        state.fixture(false);
+        let job = &mut state.jobs.value.as_mut().unwrap().jobs[0];
+        job.status = "running".into();
+        job.media.as_mut().unwrap().kind = Some("transfer".into());
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut app = Runtime::new(state, view::app, (960.0, 600.0), env);
+        app.frame(0.0);
+        assert!(
+            app.find("title-job-Local drive-Example Movie (1976)")
+                .is_some()
+        );
+        assert!(
+            app.find("title-job-Jellyfin-Example Movie (1976)")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn library_badges_queued_downloads_on_the_remote_card() {
+        let mut state = State::new();
+        state.fixture(false);
+        let job = &mut state.jobs.value.as_mut().unwrap().jobs[0];
+        job.status = "queued".into();
+        job.media.as_mut().unwrap().kind = Some("download".into());
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut app = Runtime::new(state, view::app, (960.0, 600.0), env);
+        app.frame(0.0);
+        assert!(
+            app.find("title-job-Local drive-Example Movie (1976)")
+                .is_none()
+        );
+        let badge = app
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("title-job-Jellyfin-Example Movie (1976)"))
+            .expect("queued badge on remote card");
+        assert_eq!(badge.label.as_deref(), Some("Queued"));
+        assert!(
+            app.elements()
+                .into_iter()
+                .any(|e| e.text.as_deref() == Some("Queued"))
+        );
+    }
+
+    #[test]
     fn file_info_opens_for_a_specific_copy_and_closes_to_the_project() {
         let mut state = State::new();
         state.fixture_project();
@@ -229,7 +448,8 @@ mod tests {
         app.frame(0.0);
         click(&mut app, &format!("inspect-tab-Local-{path}"));
         assert_eq!(app.state.active_inspection().unwrap().side, Side::Local);
-        click(&mut app, "close-file-info");
+        assert!(app.find("close-file-info").is_none());
+        click(&mut app, &format!("inspect-close-Local-{path}"));
         assert_eq!(app.state.inspections.len(), 1);
         assert_eq!(app.state.active_inspection().unwrap().side, Side::Remote);
         assert!(app.state.project.is_some());
@@ -284,10 +504,11 @@ mod tests {
         click(&mut app, "info-remote");
         assert_eq!(element(&app, "project-main").rect, opened.rect);
         assert_eq!(element(&app, "file-info").opacity, 1.0);
-        click(&mut app, "close-file-info");
+        let path = "compressed/movie/Example Movie/Example Movie - CRF 18.mp4";
+        click(&mut app, &format!("inspect-close-Jellyfin-{path}"));
         assert_eq!(element(&app, "project-main").rect, opened.rect);
 
-        click(&mut app, "close-file-info");
+        click(&mut app, &format!("inspect-close-Local-{path}"));
         app.frame(0.04);
         let closing = element(&app, "project-main");
         assert!(closing.rect[2] > opened.rect[2] && closing.rect[2] < closed.rect[2]);

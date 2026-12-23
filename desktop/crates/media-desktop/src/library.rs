@@ -3,7 +3,7 @@ use std::sync::Arc;
 use media_client::{Job, Kind, Side, Title, Tree};
 use rune::tok::{self, type_};
 use rune::{
-    Align, El, GrowthSpec, Pixels, ScrollSpec, Spring, SurfaceFit, TextEdit, col, el, row,
+    Align, El, GrowthSpec, Pixels, ScrollSpec, Spring, SurfaceFit, TextEdit, col, el, row, text,
     text_input,
 };
 
@@ -235,7 +235,7 @@ fn card(s: &State, side: Side, title: &Title) -> El {
         !job.finished
             && job.media.as_ref().is_some_and(|media| {
                 let folders = [&title.folder, &title.raw_folder, &title.compressed_folder];
-                let remote = media.kind.as_deref() == Some("transfer");
+                let remote = media.kind.as_deref() == Some("download");
                 (side == Side::Remote) == remote
                     && (media
                         .folder
@@ -249,7 +249,24 @@ fn card(s: &State, side: Side, title: &Title) -> El {
             })
     });
     if let Some(job) = active_job {
-        labels = labels.child(muted(job_text(job)));
+        let status_key = format!("title-job-{side}-{}", title.folder);
+        labels = labels.child(if job.status == "queued" {
+            let accent = tok::accent(0, true);
+            el().key(status_key)
+                .label("Queued")
+                .w_fit()
+                .h(21.0)
+                .px(8.0)
+                .gap(4.0)
+                .items_center()
+                .radius(10.5)
+                .fill(accent.alpha(0.16))
+                .border(1.0, accent.alpha(0.30))
+                .child(glyph(&icons::CLOCK, 12.0, accent).a11y_hidden())
+                .child(text("Queued").font(type_::LABEL).color(accent))
+        } else {
+            muted(job_text(job)).key(status_key)
+        });
     } else if side == Side::Local
         && let Some(movie) = movie
     {

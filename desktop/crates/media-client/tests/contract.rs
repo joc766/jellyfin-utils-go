@@ -1,7 +1,10 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::time::Duration;
 
-use media_client::{Client, FileCopy, JobAction, Kind, Side, Tree};
+use media_client::{Client, FileCopy, Inventory, JobAction, Kind, Side, Tree};
 use reqwest::header::{CONTENT_RANGE, RANGE};
+use serde_json::{Value, json};
 
 #[test]
 fn media_url_preserves_server_path_and_revision() {
@@ -37,6 +40,146 @@ fn job_posts_fall_back_to_the_cached_title_poster() {
     assert_eq!(urls.len(), 1);
     assert_eq!(urls[0].path(), "/api/v1/library/poster");
     assert!(urls[0].query().unwrap().contains("imdb=tt1234567"));
+}
+
+#[tokio::test]
+async fn desktop_submits_revision_pinned_actions_to_v1() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let folder = "Film (2020) [imdbid-tt1234567]";
+    let copy = |tree, name: &str, revision: &str| FileCopy {
+        path: format!("{tree}/movie/{folder}/{name}"),
+        name: name.into(),
+        revision: revision.into(),
+        ..FileCopy::default()
+    };
+    let local = copy("compressed", "Film - Extended.mkv", "local-rev");
+    let remote = copy("compressed", "Film - Jellyfin.mkv", "remote-rev");
+    let raw = copy("raw", "Film.mkv", "raw-rev");
+    let inventory = Inventory {
+        tree: Tree::Compressed,
+        local_folder: folder.into(),
+        remote_folder: folder.into(),
+        local_error: None,
+        remote_error: None,
+        fingerprint: Some("reviewed".into()),
+    };
+    let expected = [
+        (
+            "POST /api/v1/library/version-tag HTTP/1.1",
+            json!({
+                "path": local.path, "revision": "local-rev", "tag": "Extended"
+            }),
+            "200 OK",
+            json!({"path": local.path}),
+        ),
+        (
+            "POST /api/v1/movies/transfer HTTP/1.1",
+            json!({
+                "folder": folder, "remoteFolder": folder, "tree": "compressed", "library": "movie",
+                "fingerprint": "reviewed", "files": [{
+                    "name": "Film - Extended.mkv", "destinationName": "Film - Jellyfin.mkv", "replaceRevision": "remote-rev"
+                }]
+            }),
+            "202 Accepted",
+            json!({"jobIds": [71]}),
+        ),
+        (
+            "POST /api/v1/remote/download HTTP/1.1",
+            json!({
+                "path": remote.path, "revision": "remote-rev", "localPath": remote.path
+            }),
+            "202 Accepted",
+            json!({"jobIds": [72]}),
+        ),
+        (
+            "POST /api/v1/vmaf HTTP/1.1",
+            json!({
+                "raw": raw.path, "rawRevision": "raw-rev", "output": local.path, "outputRevision": "local-rev", "full": false
+            }),
+            "202 Accepted",
+            json!({"jobIds": [73]}),
+        ),
+        (
+            "POST /api/v1/library/poster-upload HTTP/1.1",
+            json!({
+                "kind": "movie", "folder": folder, "art": "poster", "fingerprint": "art-review", "replace": true
+            }),
+            "202 Accepted",
+            json!({"jobIds": [74]}),
+        ),
+    ];
+    let server = std::thread::spawn(move || {
+        for (request_line, request_body, status, response) in expected {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), request_line);
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                let header = line.trim_end();
+                if header.is_empty() {
+                    break;
+                }
+                if let Some(value) = header.strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut payload = vec![0; length.unwrap()];
+            reader.read_exact(&mut payload).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&payload).unwrap(),
+                request_body
+            );
+            let response = response.to_string();
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        }
+    });
+    assert_eq!(
+        client.edit_version(&local, "Extended").await.unwrap().path,
+        local.path
+    );
+    assert_eq!(
+        client
+            .upload(Kind::Movie, &inventory, &local, &remote.name, Some(&remote))
+            .await
+            .unwrap()
+            .job_ids,
+        [71]
+    );
+    assert_eq!(
+        client
+            .download(&remote, &remote.path)
+            .await
+            .unwrap()
+            .job_ids,
+        [72]
+    );
+    assert_eq!(
+        client.test_vmaf(&raw, &local, false).await.unwrap().job_ids,
+        [73]
+    );
+    let artwork = media_client::ArtworkUpload {
+        destination: "compressed/movie/Film/poster.jpg".into(),
+        fingerprint: "art-review".into(),
+        replace: true,
+        uploaded: false,
+    };
+    assert_eq!(
+        client
+            .upload_artwork(Kind::Movie, folder, "poster", &artwork)
+            .await
+            .unwrap()
+            .job_ids,
+        [74]
+    );
+    server.join().unwrap();
 }
 
 #[tokio::test]

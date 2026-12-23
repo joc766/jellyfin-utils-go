@@ -23,7 +23,11 @@ Title pages show active queue work directly on the affected copy card: uploads a
 
 Library and title pages show a highlighted bottom bar for the currently running job, with its title, action or transfer phase, progress, percent, remaining time, and waiting count. Clicking the bar opens the Queue.
 
-Use **Open web app** to start transfers, encodes and disc workflows, edit artwork, tags and settings, or run cleanup. Desktop still defers storage totals, VMAF submissions, Raw video and audio previews, multi-file comparison, notifications, and packaging.
+In a title project, the arrow between file cards opens a single-file **Upload** or **Download** review. Missing copies point toward the destination. For a differing pair, a known local revision change (or a newer local modification time when no verified revisions were seen in this project) can suggest uploading. Existing Jellyfin destinations require explicit replacement approval. Tagged filenames are preserved by default.
+
+Edit a local video's version tag from the inspector Summary, or start a Sample or Full VMAF test from the local compressed file's VMAF section. Click the project poster or thumbnail to browse artwork, apply a saved selection, or review uploading it to Jellyfin. Artwork selection is keyed to the project's IMDb ID.
+
+Queue → History pages through retained jobs with title/filename search, type and outcome filters, and expandable details. The app shows in-app notifications for successful and failed jobs it was following, including jobs that finish while the Mac sleeps. **Open web app** still provides encode and disc workflows, settings, and cleanup.
 
 ```sh
 cargo test --locked

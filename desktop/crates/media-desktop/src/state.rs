@@ -15,6 +15,10 @@ use crate::image_cache::ImageCache;
 use crate::player::Preview;
 use crate::posters::{Posters, load_image};
 
+#[path = "actions.rs"]
+pub mod actions;
+use actions::{ActionUpdate, Actions};
+
 pub struct Load<T> {
     pub value: Option<T>,
     pub error: Option<String>,
@@ -69,8 +73,30 @@ pub struct Inspection {
     pub side: Side,
     pub copy: FileCopy,
     pub details: Load<FileInfo>,
+    sections: [bool; 5],
     request: Option<JoinHandle<()>>,
     generation: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum InspectorSection {
+    Summary,
+    Vmaf,
+    Sample,
+    Streams,
+    Compression,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct HistoryFilters {
+    pub outcome: &'static str,
+    pub kind: &'static str,
+}
+
+impl Inspection {
+    pub fn section_open(&self, section: InspectorSection) -> bool {
+        self.sections[section as usize]
+    }
 }
 
 fn shelf_index(kind: Kind, side: Side) -> usize {
@@ -129,9 +155,10 @@ enum Update {
     JobChange(u64, Result<()>, Result<JobPage>),
     Poster(usize, u64, String, Option<Pixels>),
     QueuePoster(u64, String, Option<Pixels>),
-    History(Result<JobPage>),
+    History(Option<u64>, Result<JobPage>),
     Progress(u64, Job),
     StreamClosed(u64),
+    Action(ActionUpdate),
 }
 
 pub struct State {
@@ -161,8 +188,13 @@ pub struct State {
     pub queue_error: Option<String>,
     pub confirm_cancel: Option<u64>,
     pub history: Load<JobPage>,
+    pub history_query: TextEdit,
+    pub history_filters: HistoryFilters,
+    pub history_filter_draft: Option<HistoryFilters>,
+    pub history_expanded: HashSet<u64>,
     pub preview: Option<Preview>,
     pub position: u8,
+    pub actions: Actions,
     image_cache: ImageCache,
     client: Option<Client>,
     runtime: Option<Runtime>,
@@ -176,6 +208,7 @@ pub struct State {
     title_generation: u64,
     detail_generation: u64,
     artwork_generation: u64,
+    refresh_project_artwork: bool,
     job_generation: u64,
     job_request: Option<JoinHandle<()>>,
     stream_generation: u64,
@@ -215,8 +248,13 @@ impl State {
             queue_error: None,
             confirm_cancel: None,
             history: Load::default(),
+            history_query: TextEdit::new(""),
+            history_filters: HistoryFilters::default(),
+            history_filter_draft: None,
+            history_expanded: HashSet::new(),
             preview: None,
             position: 10,
+            actions: Actions::default(),
             image_cache: ImageCache::new(),
             client: None,
             runtime: None,
@@ -230,6 +268,7 @@ impl State {
             title_generation: 0,
             detail_generation: 0,
             artwork_generation: 0,
+            refresh_project_artwork: false,
             job_generation: 0,
             job_request: None,
             stream_generation: 0,
@@ -326,7 +365,7 @@ impl State {
         };
         let (kind, generation) = (self.kind, self.detail_generation);
         self.detail_request = self.spawn_request(move |client| async move {
-            Update::Detail(generation, client.title(kind, &folder).await)
+            Update::Detail(generation, client.compare_title(kind, &folder).await)
         });
         if self.detail_request.is_some() {
             self.detail.start();
@@ -335,7 +374,6 @@ impl State {
 
     pub fn open_project(&mut self, title: Title, side: Side) {
         self.close_project();
-        let art = title.clone();
         self.restore_library_scroll = true;
         let tree = if title.has_tree(Tree::Compressed) || !title.has_tree(Tree::Raw) {
             Tree::Compressed
@@ -351,6 +389,17 @@ impl State {
             poster: None,
             thumb: None,
         });
+        self.load_project_artwork();
+        self.refresh_detail();
+    }
+
+    fn load_project_artwork(&mut self) {
+        let Some(project) = &self.project else { return };
+        let (art, side) = (project.title.clone(), project.side);
+        if let Some(task) = self.artwork_request.take() {
+            task.abort();
+        }
+        self.artwork_generation += 1;
         let generation = self.artwork_generation;
         let other = if side == Side::Local {
             Side::Remote
@@ -384,12 +433,23 @@ impl State {
             );
             Update::Artwork(generation, poster, thumb)
         });
-        self.refresh_detail();
+    }
+
+    fn refresh_saved_artwork(&mut self) {
+        self.refresh_project_artwork = true;
+        for shelf in &mut self.shelves {
+            shelf.posters.reset();
+        }
+        self.queue_posters.reset();
+        self.refresh_library();
     }
 
     pub fn close_project(&mut self) {
+        self.close_action_dialogs();
+        self.clear_verified_copies();
         self.close_inspections();
         self.project = None;
+        self.refresh_project_artwork = false;
         self.detail = Load::default();
         self.artwork_generation += 1;
         if let Some(request) = self.artwork_request.take() {
@@ -449,9 +509,13 @@ impl State {
         self.closing_inspection = None;
     }
 
-    pub fn close_active_inspection(&mut self) {
-        if let Some(key) = self.active_inspection.clone() {
-            self.close_inspection(&key);
+    pub fn toggle_inspection_section(&mut self, section: InspectorSection) {
+        if let Some(info) = self
+            .inspections
+            .iter_mut()
+            .find(|info| Some(&info.key) == self.active_inspection.as_ref())
+        {
+            info.sections[section as usize] = !info.section_open(section);
         }
     }
 
@@ -503,6 +567,7 @@ impl State {
             side,
             copy,
             details: Load::default(),
+            sections: [true, false, false, false, false],
             request: None,
             generation: 0,
         });
@@ -744,6 +809,7 @@ impl State {
     }
 
     pub fn open_queue(&mut self) {
+        self.close_action_dialogs();
         self.queue_open = true;
         self.close_inspections();
         self.refresh_jobs();
@@ -851,12 +917,11 @@ impl State {
             return;
         }
         if self
-            .spawn_request(
-                move |client| async move { Update::History(client.history(before).await) },
-            )
+            .spawn_request(move |client| async move {
+                Update::History(before, client.history(before).await)
+            })
             .is_some()
         {
-            // Replace the page only after a successful read; retain it on failure.
             self.history.start();
         }
     }
@@ -932,13 +997,45 @@ impl State {
                     self.shelves[shelf_index(kind, side)].titles.finish(result);
                     if loaded && kind == self.kind {
                         self.load_posters(side);
+                        if let Some(project) =
+                            self.project.as_ref().filter(|project| project.side == side)
+                            && let Some(title) = self
+                                .shelf(side)
+                                .titles
+                                .value
+                                .iter()
+                                .flatten()
+                                .find(|title| {
+                                    title_matches(
+                                        title,
+                                        &project.title.folder,
+                                        project.title.imdb().as_deref(),
+                                    )
+                                })
+                            && (title.artwork != project.title.artwork
+                                || title.thumb != project.title.thumb
+                                || title.poster_path != project.title.poster_path
+                                || title.selected_poster != project.title.selected_poster
+                                || title.has_poster != project.title.has_poster
+                                || self.refresh_project_artwork)
+                        {
+                            let title = title.clone();
+                            self.project.as_mut().unwrap().title = title;
+                            self.refresh_project_artwork = false;
+                            self.load_project_artwork();
+                        }
                     }
                 }
                 Update::Catalog(generation, result) if generation == self.title_generation => {
                     self.catalog.finish(result);
                 }
                 Update::Detail(generation, result) if generation == self.detail_generation => {
-                    self.detail.finish(result)
+                    let loaded = result.is_ok();
+                    self.detail.finish(result);
+                    if loaded {
+                        self.remember_verified_copies();
+                        self.refresh_inspection_copies();
+                    }
                 }
                 Update::Missing(generation, result) if generation == self.title_generation => {
                     self.missing.finish(result);
@@ -997,32 +1094,43 @@ impl State {
                 Update::QueuePoster(generation, folder, pixels) => {
                     self.queue_posters.accept(generation, folder, pixels)
                 }
-                Update::History(result) => {
+                Update::History(before, result) => {
+                    let result = result.map(|mut page| {
+                        if before.is_some()
+                            && let Some(previous) = self.history.value.take()
+                        {
+                            let mut jobs = previous.jobs;
+                            jobs.append(&mut page.jobs);
+                            jobs.sort_by_key(|job| std::cmp::Reverse(job.id));
+                            jobs.dedup_by_key(|job| job.id);
+                            page.jobs = jobs;
+                        }
+                        page
+                    });
                     self.history.finish(result);
                     self.load_queue_posters();
                 }
                 Update::Progress(generation, job)
                     if self.watched.is_some() && generation == self.stream_generation =>
                 {
-                    let finished = job.finished;
+                    if job.finished {
+                        self.finish_job_notice(&job);
+                    }
                     if let Some(existing) = self.jobs.value.as_mut().and_then(|page| {
                         page.jobs
                             .iter_mut()
                             .find(|existing| existing.id == job.id && !existing.finished)
                     }) {
                         *existing = job;
-                        if finished {
-                            self.refresh_library();
+                        if existing.finished {
                             self.refresh_jobs();
-                            if self.project.is_some() {
-                                self.refresh_detail();
-                            }
                         }
                     }
                 }
                 Update::StreamClosed(generation) if generation == self.stream_generation => {
                     self.watched = None;
                 }
+                Update::Action(update) => self.apply_action_update(update),
                 _ => {}
             }
         }
@@ -1047,11 +1155,18 @@ impl State {
         if let Some(preview) = &mut self.preview {
             changed |= preview.poll(tx);
         }
+        changed |= self.poll_actions();
         changed
     }
 
     fn apply_jobs(&mut self, snapshot: Result<JobPage>) {
         let loaded = snapshot.is_ok();
+        if let Ok(page) = &snapshot {
+            if let Some(previous) = self.jobs.value.as_ref() {
+                self.actions.track_active(&previous.jobs);
+            }
+            self.observe_jobs(&page.jobs);
+        }
         self.jobs.finish(snapshot);
         if loaded {
             self.watch_active();
@@ -1105,6 +1220,8 @@ impl State {
                     browse_path: None,
                 }),
                 encode_pass: Some(1),
+                queued_at: None,
+                ended_at: None,
             }],
             next_before_id: None,
         });
@@ -1121,6 +1238,7 @@ impl State {
                 remote_folder: "Example Movie (1976)".into(),
                 local_error: None,
                 remote_error: None,
+                fingerprint: Some("demo".into()),
             }],
             files: vec![TitleFile {
                 id: "compressed/example".into(),
@@ -1220,6 +1338,56 @@ mod tests {
         app.frame(1.0 / 60.0);
         assert!(app.state.confirm_cancel.is_none());
         assert!(app.state.queue_busy);
+    }
+
+    #[test]
+    fn history_appends_pages_and_job_outcomes_notify_once() {
+        let mut state = State::new();
+        state.fixture(false);
+        let mut job = state.jobs.value.as_ref().unwrap().jobs[0].clone();
+        let mut historical = job.clone();
+        historical.id -= 1;
+        historical.status = "completed".into();
+        historical.finished = true;
+        let snapshot = JobPage {
+            jobs: vec![job.clone(), historical.clone()],
+            next_before_id: None,
+        };
+        state.apply_jobs(Ok(snapshot));
+        assert!(state.actions.notices.is_empty());
+        state
+            .send
+            .send(Update::History(
+                None,
+                Ok(JobPage {
+                    jobs: vec![historical.clone()],
+                    next_before_id: Some(historical.id),
+                }),
+            ))
+            .unwrap();
+        state.poll(0.0, &mut Tx::default());
+        let before = historical.id;
+        historical.id -= 1;
+        state
+            .send
+            .send(Update::History(
+                Some(before),
+                Ok(JobPage {
+                    jobs: vec![historical],
+                    next_before_id: None,
+                }),
+            ))
+            .unwrap();
+        state.poll(0.0, &mut Tx::default());
+        assert_eq!(state.history.value.as_ref().unwrap().jobs.len(), 2);
+        job.status = "failed".into();
+        job.finished = true;
+        state.observe_jobs(&[job.clone()]);
+        state.observe_jobs(&[job.clone()]);
+        assert_eq!(state.actions.notices.len(), 1);
+        assert_eq!(state.actions.notices[0].job, Some(job.id));
+        assert!(state.actions.notices[0].error);
+        assert_eq!(state.history.value.as_ref().unwrap().jobs[0].id, job.id);
     }
 
     #[test]

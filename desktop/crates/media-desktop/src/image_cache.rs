@@ -151,6 +151,16 @@ impl ImageCache {
         }
     }
 
+    pub async fn invalidate(&self, url: &Url) {
+        let flight = self.flight(url).await;
+        let _guard = flight.lock().await;
+        let prefix = format!("{}:", url.as_str());
+        if let Ok(mut decoded) = self.inner.decoded.lock() {
+            decoded.retain(|key, _| !key.starts_with(&prefix));
+        }
+        self.remove(url);
+    }
+
     pub async fn flight(&self, url: &Url) -> Arc<Mutex<()>> {
         self.inner
             .flights

@@ -12,7 +12,7 @@ use rune_kit_core::sortable::{SortableItem, SortableList, watch_scroll_viewport}
 use rune_kit_core::{Dialog, Kit};
 
 use crate::icons;
-use crate::state::{Load, State, job_folder, waiting_jobs};
+use crate::state::{Load, State, actions, job_folder, waiting_jobs};
 
 const JOB_LIST: &str = "job-list";
 const WAITING_LIST: &str = "waiting-jobs";
@@ -109,7 +109,11 @@ pub fn icon_button(
     icon_button_box(key, label, icon).on_press(action)
 }
 
-fn icon_button_box(key: impl Into<String>, label: impl Into<String>, icon: &'static Icon) -> El {
+pub(crate) fn icon_button_box(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    icon: &'static Icon,
+) -> El {
     interactive(
         button_box(key, label, false)
             .size(32.0, 32.0)
@@ -213,6 +217,7 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
         .gap(14.0)
         .fill(t.bg)
         .child(toolbar)
+        .children(actions::notifications(s))
         .child(content);
     if !s.queue_open
         && let Some(job) = running
@@ -220,6 +225,10 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(current_job_bar(s, job, waiting));
     }
     let mut layer = Vec::new();
+    actions::render_dialogs(s, &mut layer);
+    if s.queue_open && s.history_open {
+        history_filter_dialog(s, &mut layer);
+    }
     if s.queue_open
         && !s.history_open
         && let Some(job) = s.confirm_cancel.and_then(|id| s.cancellable_job(id))
@@ -372,13 +381,14 @@ fn queue(s: &State) -> El {
     if let Some(status) = load_status(load, "jobs") {
         pane = pane.child(status);
     }
-    if !s.history_open {
-        if let Some(error) = &s.queue_error {
-            pane = pane.child(body(error));
-        }
-        if s.queue_busy && s.pending_queue_order.is_none() {
-            pane = pane.child(muted("Updating queue…"));
-        }
+    if s.history_open {
+        return pane.child(history_view(s));
+    }
+    if let Some(error) = &s.queue_error {
+        pane = pane.child(body(error));
+    }
+    if s.queue_busy && s.pending_queue_order.is_none() {
+        pane = pane.child(muted("Updating queue…"));
     }
     let mut list = col()
         .key(JOB_LIST)
@@ -387,72 +397,60 @@ fn queue(s: &State) -> El {
         .gap(5.0)
         .scroll(ScrollSpec::default());
     if let Some(page) = &load.value {
-        if s.history_open {
-            if page.jobs.is_empty() {
-                list = list.child(muted("No job history"));
-            }
-            list = list.children(page.jobs.iter().map(|job| job_row(s, job)));
-            if let Some(before) = page.next_before_id {
-                pane = pane.child(button("older", "Older jobs", false, move |s| {
-                    s.load_history(Some(before))
-                }));
-            }
-        } else {
-            let mut waiting_rows: Vec<_> = waiting_jobs(page).collect();
-            if let Some(order) = &s.pending_queue_order {
-                waiting_rows.sort_by_cached_key(|job| {
-                    order
-                        .iter()
-                        .position(|&id| id == job.id)
-                        .unwrap_or(order.len())
-                });
-            }
-            let waiting: Arc<[u64]> = waiting_rows.iter().map(|job| job.id).collect();
-            let group = |list: El, heading, statuses: &[&str]| {
-                let mut group = page
-                    .jobs
+        let mut waiting_rows: Vec<_> = waiting_jobs(page).collect();
+        if let Some(order) = &s.pending_queue_order {
+            waiting_rows.sort_by_cached_key(|job| {
+                order
                     .iter()
-                    .filter(|job| !job.finished && statuses.contains(&job.status.as_str()))
-                    .peekable();
-                if group.peek().is_some() {
-                    list.child(body(heading))
-                        .children(group.map(|job| queue_row(s, job, &waiting)))
-                } else {
-                    list
-                }
-            };
-            list = group(list, "Running", &["running"]);
-            if !waiting.is_empty() {
-                let items = waiting_rows
-                    .into_iter()
-                    .map(|job| waiting_item(s, job, &waiting));
-                let order = waiting.clone();
-                let sortable = SortableList::new(WAITING_LIST)
-                    .label("Waiting jobs")
-                    .gap(5.0)
-                    .scroll_viewport_key(JOB_LIST)
-                    .state(&s.queue_sortable, |s: &mut State| &mut s.queue_sortable)
-                    .items(items)
-                    .on_move_tx(move |s, movement, tx| {
-                        if let Ok(id) = movement.item_id.parse()
-                            && order.get(movement.from_index) == Some(&id)
-                            && movement.to_index < order.len()
-                        {
-                            move_waiting_job(s, &order, movement.from_index, movement.to_index, tx);
-                        }
-                    })
-                    .build(&Kit::neutral(true))
-                    .max_w(900.0);
-                list = list.child(body("Waiting")).child(sortable);
+                    .position(|&id| id == job.id)
+                    .unwrap_or(order.len())
+            });
+        }
+        let waiting: Arc<[u64]> = waiting_rows.iter().map(|job| job.id).collect();
+        let group = |list: El, heading, statuses: &[&str]| {
+            let mut group = page
+                .jobs
+                .iter()
+                .filter(|job| !job.finished && statuses.contains(&job.status.as_str()))
+                .peekable();
+            if group.peek().is_some() {
+                list.child(body(heading))
+                    .children(group.map(|job| queue_row(s, job, &waiting)))
+            } else {
+                list
             }
-            list = group(
-                list,
-                "Paused and stopping",
-                &["paused", "pausing", "cancelling"],
-            );
-            if page.jobs.iter().all(|job| job.finished) {
-                list = list.child(muted("No active or waiting jobs"));
-            }
+        };
+        list = group(list, "Running", &["running"]);
+        if !waiting.is_empty() {
+            let items = waiting_rows
+                .into_iter()
+                .map(|job| waiting_item(s, job, &waiting));
+            let order = waiting.clone();
+            let sortable = SortableList::new(WAITING_LIST)
+                .label("Waiting jobs")
+                .gap(5.0)
+                .scroll_viewport_key(JOB_LIST)
+                .state(&s.queue_sortable, |s: &mut State| &mut s.queue_sortable)
+                .items(items)
+                .on_move_tx(move |s, movement, tx| {
+                    if let Ok(id) = movement.item_id.parse()
+                        && order.get(movement.from_index) == Some(&id)
+                        && movement.to_index < order.len()
+                    {
+                        move_waiting_job(s, &order, movement.from_index, movement.to_index, tx);
+                    }
+                })
+                .build(&Kit::neutral(true))
+                .max_w(900.0);
+            list = list.child(body("Waiting")).child(sortable);
+        }
+        list = group(
+            list,
+            "Paused and stopping",
+            &["paused", "pausing", "cancelling"],
+        );
+        if page.jobs.iter().all(|job| job.finished) {
+            list = list.child(muted("No active or waiting jobs"));
         }
     }
     pane.child(watch_scroll_viewport(list, WAITING_LIST))
@@ -502,7 +500,7 @@ fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>) -> El {
         || job.cleaning_up
         || matches!(job.status.as_str(), "pausing" | "cancelling")
     {
-        return job_row(s, job);
+        return job_card(s, job, job_content(s, job, None));
     }
     let id = job.id;
     let interruptible = job.transfer_phase.as_deref() != Some("publishing");
@@ -569,7 +567,7 @@ fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>) -> El {
             .disabled(s.queue_busy),
         );
     }
-    job_card(s, job, Some(controls))
+    job_card(s, job, job_content(s, job, Some(controls)))
 }
 
 fn metric(label: &'static str, value: String) -> El {
@@ -586,14 +584,14 @@ fn metric(label: &'static str, value: String) -> El {
         )
 }
 
-fn job_card(s: &State, job: &Job, actions: Option<El>) -> El {
+fn job_card(s: &State, job: &Job, content: El) -> El {
     let body = row()
         .w_full()
         .gap(12.0)
         .items_start()
         .min_w(0.0)
         .child(job_poster(s, job))
-        .child(job_content(s, job, actions));
+        .child(content);
     col()
         .key(format!("job-{}", job.id))
         .w_full()
@@ -604,8 +602,303 @@ fn job_card(s: &State, job: &Job, actions: Option<El>) -> El {
         .child(body)
 }
 
-fn job_row(s: &State, job: &Job) -> El {
-    job_card(s, job, None)
+fn history_card(s: &State, job: &Job, selected: bool) -> El {
+    let id = job.id;
+    let expanded = selected || s.history_expanded.contains(&id);
+    let details = if selected {
+        button("history-clear-target", "Close details", false, |s| {
+            s.actions.history_job = None;
+            s.actions.history_target = None;
+        })
+    } else {
+        button(
+            format!("job-details-{id}"),
+            if expanded { "Hide details" } else { "Details" },
+            expanded,
+            move |s| {
+                if !s.history_expanded.remove(&id) {
+                    s.history_expanded.insert(id);
+                }
+            },
+        )
+    };
+    let mut summary = vec![format!("#{id} · {}", outcome_label(job))];
+    if job.elapsed_seconds.is_finite() && job.elapsed_seconds > 0.0 {
+        summary.push(format!("Duration {}", clock_text(job.elapsed_seconds)));
+    }
+    if let Some(finished) = history_timestamp(job.ended_at) {
+        summary.push(format!("Finished {finished}"));
+    }
+    let content = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(5.0)
+        .child(job_header(s, job))
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(summary.join("   ·   "))
+                        .font(type_::LABEL)
+                        .color(theme().text_secondary)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(details.shrink_by(0.0)),
+        )
+        .children(expanded.then(|| history_details(job)));
+    job_card(s, job, content)
+}
+
+fn history_view(s: &State) -> El {
+    const DATE: &[time::format_description::FormatItem<'static>] =
+        time::macros::format_description!("[year]-[month]-[day]");
+    let mut list = col()
+        .key("history-list")
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(7.0)
+        .scroll(ScrollSpec::default());
+    if let Some(job) = &s.actions.history_job {
+        list = list.child(history_card(s, job, true));
+    }
+    if let Some(page) = &s.history.value {
+        let query = s.history_query.text.trim().to_lowercase();
+        let mut date = None;
+        let mut matches = 0;
+        for job in page.jobs.iter().filter(|job| {
+            s.actions
+                .history_job
+                .as_ref()
+                .is_none_or(|target| target.id != job.id)
+                && (s.history_filters.outcome.is_empty() || s.history_filters.outcome == job.status)
+                && history_kind_matches(s.history_filters.kind, job)
+                && (query.is_empty()
+                    || s.job_title(job).to_lowercase().contains(&query)
+                    || job.label.to_lowercase().contains(&query)
+                    || job.media.as_ref().is_some_and(|media| {
+                        [media.input.as_deref(), media.output.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|path| path.to_lowercase().contains(&query))
+                    }))
+        }) {
+            matches += 1;
+            let day = job
+                .queued_at
+                .filter(|time| *time > 0)
+                .and_then(|time| time::OffsetDateTime::from_unix_timestamp(time / 1000).ok())
+                .and_then(|time| time.format(DATE).ok())
+                .unwrap_or_else(|| "Date unavailable".into());
+            if date.as_ref() != Some(&day) {
+                list = list.child(heading(&day));
+                date = Some(day);
+            }
+            list = list.child(history_card(s, job, false));
+        }
+        if matches == 0 {
+            list = list.child(muted(if page.next_before_id.is_some() {
+                "No matches in the loaded jobs."
+            } else {
+                "No matching jobs."
+            }));
+        }
+        if let Some(before) = page.next_before_id {
+            list = list.child(
+                button(
+                    format!("history-older-{before}"),
+                    if s.history.pending {
+                        "Loading older jobs…"
+                    } else {
+                        "Older jobs"
+                    },
+                    false,
+                    move |s| s.load_history(Some(before)),
+                )
+                .disabled(s.history.pending)
+                .on_visible(move |s: &mut State, visible, tx| {
+                    if visible && s.history.error.is_none() && !s.history.pending {
+                        s.load_history(Some(before));
+                    } else {
+                        tx.live_only();
+                    }
+                }),
+            );
+        }
+    }
+    let filter_count = usize::from(!s.history_filters.outcome.is_empty())
+        + usize::from(!s.history_filters.kind.is_empty());
+    col()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    crate::library::search_field(
+                        "history-search",
+                        "Find a title or filename",
+                        &s.history_query,
+                        |s: &mut State| &mut s.history_query,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(button(
+                    "history-filters",
+                    if filter_count == 0 {
+                        "Filters".into()
+                    } else {
+                        format!("Filters · {filter_count}")
+                    },
+                    filter_count != 0,
+                    |s| s.history_filter_draft = Some(s.history_filters),
+                )),
+        )
+        .child(list)
+}
+
+fn history_filter_dialog(s: &State, layer: &mut Vec<El>) {
+    let Some(draft) = s.history_filter_draft else {
+        return;
+    };
+    Dialog::new("history-filter-dialog", "History filters")
+        .open(true)
+        .width(510.0)
+        .fit()
+        .close_button(false)
+        .focus_return("history-filters")
+        .on_close(|s: &mut State| s.history_filter_draft = None)
+        .child(
+            col()
+                .padding(16.0)
+                .gap(10.0)
+                .child(body("Outcome"))
+                .child(
+                    row().gap(5.0).children(
+                        [
+                            ("", "All"),
+                            ("completed", "Completed"),
+                            ("failed", "Failed"),
+                            ("cancelled", "Cancelled"),
+                        ]
+                        .map(|(value, label)| {
+                            button(
+                                format!("history-outcome-{value}"),
+                                label,
+                                draft.outcome == value,
+                                move |s| {
+                                    if let Some(draft) = &mut s.history_filter_draft {
+                                        draft.outcome = value;
+                                    }
+                                },
+                            )
+                        }),
+                    ),
+                )
+                .child(body("Job type"))
+                .child(
+                    row().gap(5.0).children(
+                        [
+                            ("", "All"),
+                            ("upload", "Upload"),
+                            ("download", "Download"),
+                            ("vmaf", "VMAF"),
+                            ("encode", "Encode"),
+                            ("rip", "Rip"),
+                            ("job", "Other"),
+                        ]
+                        .map(|(value, label)| {
+                            button(
+                                format!("history-kind-{value}"),
+                                label,
+                                draft.kind == value,
+                                move |s| {
+                                    if let Some(draft) = &mut s.history_filter_draft {
+                                        draft.kind = value;
+                                    }
+                                },
+                            )
+                        }),
+                    ),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(button("history-filters-reset", "Reset", false, |s| {
+                            s.history_filter_draft = Some(crate::state::HistoryFilters::default());
+                        }))
+                        .child(el().grow(1.0))
+                        .child(button("history-filters-cancel", "Cancel", false, |s| {
+                            s.history_filter_draft = None
+                        }))
+                        .child(button("history-filters-apply", "Apply", true, |s| {
+                            if let Some(draft) = s.history_filter_draft.take() {
+                                s.history_filters = draft;
+                            }
+                        })),
+                ),
+        )
+        .build(&Kit::neutral(true), layer);
+}
+
+fn history_kind_matches(filter: &str, job: &Job) -> bool {
+    let action = job_action(job);
+    match filter {
+        "" => true,
+        "job" => !matches!(
+            action.as_str(),
+            "upload" | "download" | "vmaf" | "encode" | "compress" | "rip"
+        ),
+        "encode" => matches!(action.as_str(), "encode" | "compress"),
+        filter => filter == action,
+    }
+}
+
+fn outcome_label(job: &Job) -> &str {
+    match job.status.as_str() {
+        "completed" => "Completed",
+        "failed" => "Failed",
+        "cancelled" => "Cancelled",
+        status => status,
+    }
+}
+
+fn history_timestamp(millis: Option<i64>) -> Option<String> {
+    const STAMP: &[time::format_description::FormatItem<'static>] =
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second] UTC");
+    millis
+        .filter(|time| *time > 0)
+        .and_then(|time| time::OffsetDateTime::from_unix_timestamp(time / 1000).ok())
+        .and_then(|time| time.format(STAMP).ok())
+}
+
+fn history_details(job: &Job) -> El {
+    col()
+        .gap(5.0)
+        .children(history_timestamp(job.queued_at).map(|time| muted(format!("Queued: {time}"))))
+        .children(
+            job.media
+                .iter()
+                .flat_map(|media| [("Source", &media.input), ("Output", &media.output)])
+                .filter_map(|(label, path)| {
+                    path.as_ref().filter(|path| !path.is_empty()).map(|path| {
+                        text(format!("{label}: {path}"))
+                            .color(theme().text_secondary)
+                            .wrap()
+                    })
+                }),
+        )
+        .children(
+            job.error
+                .as_deref()
+                .filter(|message| !message.is_empty())
+                .map(|message| text(message).color(theme().text).wrap()),
+        )
 }
 
 fn job_poster(s: &State, job: &Job) -> El {
@@ -628,12 +921,8 @@ fn job_poster(s: &State, job: &Job) -> El {
     }
 }
 
-fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
-    let percent = job.percent.clamp(0.0, 100.0);
+fn job_header(s: &State, job: &Job) -> El {
     let title = s.job_title(job);
-    let phase = (!job.finished)
-        .then(|| job.transfer_phase.as_deref().and_then(transfer_phase_label))
-        .flatten();
     let action_badge = el()
         .px(8.0)
         .h(21.0)
@@ -666,14 +955,21 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
     } else {
         body(title.clone()).grow(1.0).min_w(0.0)
     };
-    let percent_color = if job.finished {
-        theme().text_secondary
-    } else {
-        tok::accent(0, true)
-    };
+    row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .min_w(0.0)
+        .child(title_el)
+        .child(action_badge)
+}
+
+fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
+    let percent = job.percent.clamp(0.0, 100.0);
+    let phase = job.transfer_phase.as_deref().and_then(transfer_phase_label);
     let percent_el = text(format!("{percent:.1}%"))
         .font(type_::TITLE)
-        .color(percent_color);
+        .color(tok::accent(0, true));
     let transfer = job
         .media
         .as_ref()
@@ -686,15 +982,11 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
             size(job.transfer_total_bytes)
         ))
     });
-    let mut card = col().grow(1.0).min_w(0.0).gap(6.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .min_w(0.0)
-            .child(title_el)
-            .child(action_badge),
-    );
+    let mut card = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(job_header(s, job));
     let mut info_line = row().w_full().h(18.0).gap(10.0).items_center();
     if let Some(phase) = phase {
         info_line = info_line.child(muted(phase));
@@ -721,9 +1013,7 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
             .child(bar)
             .child(percent_el),
     );
-    let remaining = if job.finished {
-        "—".to_owned()
-    } else if let Some(seconds) = job.remaining_seconds.filter(|seconds| *seconds > 0.0) {
+    let remaining = if let Some(seconds) = job.remaining_seconds.filter(|seconds| *seconds > 0.0) {
         clock_text(seconds)
     } else {
         "—".to_owned()
@@ -754,16 +1044,14 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
                 ),
         )
     };
-    let mut stats = row()
+    let stats = row()
         .w_full()
         .gap(14.0)
         .items_center()
         .child(metric("Elapsed", clock_text(job.elapsed_seconds)))
         .child(metric("Est. remaining", remaining))
-        .child(metric(speed_label, speed_value));
-    if let Some(actions) = actions {
-        stats = stats.child(actions);
-    }
+        .child(metric(speed_label, speed_value))
+        .children(actions);
     card = card.child(stats);
     if let Some(error) = &job.error {
         card = card.child(body(error));
