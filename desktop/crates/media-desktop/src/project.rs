@@ -450,8 +450,8 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
         .child(body_col);
     if let Some(job) = active_job {
         card = card.child(
-            row()
-                .gap(6.0)
+            col()
+                .gap(2.0)
                 .items_center()
                 .child(job_ring(s, job, 28.0))
                 .child(muted(task_word(job))),
