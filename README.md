@@ -134,6 +134,21 @@ go run ./cli watch 42
 echo '{"tool":"makemkv","action":"drives","replay":true}' | go run ./cli preview
 ```
 
+### Scan and query videos
+
+```sh
+go run ./cli scan all remote
+go run ./cli videos all remote --min-height 1080 --min-bitrate 8000000
+go run ./cli scan movie local
+go run ./cli videos movie local | jq '.[] | select(.height == 720)'
+```
+
+Choose `movie`, `tv` or `all`, then `local` (the Media Manager host) or `remote` (its configured SSH library). Both commands list current files under raw and compressed title folders, including extras and episodes. Remote queries require SSH access.
+
+`scan` runs synchronously, one video at a time. It saves each successful detailed ffprobe result in SQLite. Running it again reuses results for the same location and revision (size and modification time, plus inode on SSH). A height label alone cannot supply bitrate. One scan can run per catalog; a concurrent scan returns HTTP 409. The CLI prints `found`, `cached`, `probed` and a `failures` map keyed by path. File failures produce a nonzero exit after printing the summary. Rerun after a failure or interruption to resume.
+
+`videos` never runs ffprobe. It returns a JSON array sorted by path. Unknown measurements are omitted and cannot satisfy an inclusive minimum. `bitrate` is overall container bitrate in bits per second; `height` is the first video stream height in pixels. Each row includes `kind`, `side`, `folder`, `path`, `revision`, `bytes` and an optional `imdb` from the folder suffix. Use `title KIND FOLDER` to inspect copies, then preview and confirm actions against current revisions. Multiple files can share an IMDb ID. Paths and folder names can change on rename.
+
 ### Versioned API behavior
 
 - **Library:** `GET /api/v1/library/titles?kind=movie&side=local` lists titles. `GET /api/v1/library/title?kind=movie&folder=…` returns both trees in one response. `files` pairs the two locations by exact name first and verified rename second. Each compressed video includes source provenance (`recorded`, `selected`, `assumed`, or `none`); `source.fileId` points to a raw row in the same response when available. Local or remote failures appear on that tree’s inventory, so a remote outage does not erase local files. A valid folder with no files returns an empty inventory. Use `compareCopies=true` to request verification of same-name copies too, and refresh while `checkingCopies` is true.

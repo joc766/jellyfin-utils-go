@@ -10,6 +10,14 @@ type Submission struct {
 	JobIDs []int `json:"jobIds"`
 }
 
+// ScanResult counts videos by file revision. Failures are keyed by library path.
+type ScanResult struct {
+	Found    int               `json:"found"`
+	Cached   int               `json:"cached"`
+	Probed   int               `json:"probed"`
+	Failures map[string]string `json:"failures"`
+}
+
 type Plan struct {
 	Label      string            `json:"label"`
 	Command    []string          `json:"command"`

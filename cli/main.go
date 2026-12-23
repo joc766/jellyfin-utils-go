@@ -26,6 +26,8 @@ func main() {
 	server := flag.String("server", base, "Media Manager server origin")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage: cli [flags] [titles KIND SIDE | title KIND FOLDER | jobs | job ID | history [BEFORE_ID] | watch ID | preview | submit]")
+		fmt.Fprintln(os.Stderr, "       cli [flags] scan movie|tv|all local|remote")
+		fmt.Fprintln(os.Stderr, "       cli [flags] videos movie|tv|all local|remote [--min-height PX] [--min-bitrate BPS]")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -84,6 +86,37 @@ func run(ctx context.Context, api *client.Client, args []string, legacyPreview b
 			}
 			route += "?beforeId=" + strconv.Itoa(id)
 		}
+	case len(args) == 3 && args[0] == "scan":
+		route = "/api/v1/library/scan?" + url.Values{"kind": {args[1]}, "side": {args[2]}}.Encode()
+		var summary client.ScanResult
+		if err := api.Call(ctx, http.MethodPost, route, nil, &summary); err != nil {
+			return err
+		}
+		if err := output.Encode(summary); err != nil {
+			return err
+		}
+		if len(summary.Failures) > 0 {
+			return fmt.Errorf("inspection failed for %d file(s)", len(summary.Failures))
+		}
+		return nil
+	case len(args) >= 3 && args[0] == "videos":
+		filters := flag.NewFlagSet("videos", flag.ContinueOnError)
+		height := filters.String("min-height", "", "minimum video height in pixels")
+		bitrate := filters.String("min-bitrate", "", "minimum container bitrate in bits per second")
+		if err := filters.Parse(args[3:]); err != nil {
+			return err
+		}
+		if filters.NArg() != 0 {
+			return fmt.Errorf("unexpected argument %q", filters.Arg(0))
+		}
+		q := url.Values{"kind": {args[1]}, "side": {args[2]}}
+		if *height != "" {
+			q.Set("minHeight", *height)
+		}
+		if *bitrate != "" {
+			q.Set("minBitrate", *bitrate)
+		}
+		route = "/api/v1/library/videos?" + q.Encode()
 	case len(args) == 3 && args[0] == "titles":
 		route = "/api/v1/library/titles?" + url.Values{"kind": {args[1]}, "side": {args[2]}}.Encode()
 	case len(args) == 3 && args[0] == "title":

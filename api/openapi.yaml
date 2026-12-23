@@ -207,6 +207,58 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/TitleDetail'}
         default: {$ref: '#/components/responses/Error'}
+  /library/scan:
+    post:
+      operationId: scanLibrary
+      summary: Synchronously cache missing video probes for current raw and compressed files
+      parameters:
+        - &scanKind {name: kind, in: query, required: true, schema: {type: string, enum: [movie, tv, all]}}
+        - &scanSide {name: side, in: query, required: true, schema: {type: string, enum: [local, remote]}}
+      responses:
+        '200':
+          description: Scan completed; inspect failures for individual paths to retry
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [found, cached, probed, failures]
+                properties:
+                  found: {type: integer}
+                  cached: {type: integer}
+                  probed: {type: integer}
+                  failures: {type: object, additionalProperties: {type: string}}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /library/videos:
+    get:
+      operationId: listVideos
+      summary: List live videos with cached measurements, without running ffprobe
+      parameters:
+        - *scanKind
+        - *scanSide
+        - {name: minHeight, in: query, description: Inclusive pixels, schema: {type: integer, minimum: 1}}
+        - {name: minBitrate, in: query, description: Inclusive container bits per second, schema: {type: integer, minimum: 1}}
+      responses:
+        '200':
+          description: Videos sorted by path. Unknown measurements are omitted and do not match filters.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [kind, side, folder, path, revision, bytes]
+                  properties:
+                    kind: {type: string, enum: [movie, tv]}
+                    side: {type: string, enum: [local, remote]}
+                    folder: {type: string}
+                    imdb: {type: string}
+                    path: {type: string}
+                    revision: {type: string}
+                    bytes: {type: integer, format: int64}
+                    height: {type: integer}
+                    bitrate: {type: integer, format: int64}
+        default: {$ref: '#/components/responses/Error'}
   /library/titles:
     get:
       operationId: listTitles
