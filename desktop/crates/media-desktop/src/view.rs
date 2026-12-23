@@ -5,8 +5,8 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use media_client::{Job, JobAction, Kind};
 use rune::tok::{self, Theme, type_};
 use rune::{
-    Color, Cursor, Cx, El, Icon, LineCap, Path, ScrollSpec, Shape, SurfaceFit, canvas, col, el,
-    row, text,
+    Color, Cursor, Curve, Cx, Easing, El, Icon, LineCap, Path, ScrollSpec, Shape, SurfaceFit,
+    canvas, col, el, row, text,
 };
 
 use crate::icons;
@@ -49,6 +49,14 @@ pub fn size(bytes: u64) -> String {
 pub fn interactive(el: El) -> El {
     el.hover(Color::WHITE.alpha(0.06))
         .press(Color::WHITE.alpha(0.10))
+        .hover_motion(
+            Curve::tween(0.08, Easing::EASE_OUT),
+            Curve::tween(0.12, Easing::EASE_OUT),
+        )
+        .press_motion(
+            Curve::tween(0.06, Easing::EASE_OUT),
+            Curve::tween(0.10, Easing::EASE_OUT),
+        )
         .cursor(Cursor::Pointer)
 }
 

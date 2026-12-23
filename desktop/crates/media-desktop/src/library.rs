@@ -3,7 +3,8 @@ use std::sync::Arc;
 use media_client::{Job, Kind, Side, Title, Tree};
 use rune::tok::{self, type_};
 use rune::{
-    Align, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, col, el, row, text_input,
+    Align, El, GrowthSpec, Pixels, ScrollSpec, Spring, SurfaceFit, TextEdit, col, el, row,
+    text_input,
 };
 
 use crate::icons;
@@ -79,6 +80,7 @@ pub fn page(s: &State) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(9.0)
+        .motion(Spring::new(0.14, 0.0))
         .child(heading("Library"))
         .child(controls)
         .child(
