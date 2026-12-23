@@ -193,15 +193,101 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         crate::library::page(s)
     };
-    col()
+    let running = s.jobs.value.iter().flat_map(|page| &page.jobs).find(|job| {
+        !job.finished && !matches!(job.status.as_str(), "queued" | "paused") && !job.cleaning_up
+    });
+    let waiting = s
+        .jobs
+        .value
+        .iter()
+        .flat_map(|page| &page.jobs)
+        .filter(|job| job.status == "queued")
+        .count();
+    let mut root = col()
         .w_full()
         .h_full()
         .padding(20.0)
         .gap(14.0)
         .fill(t.bg)
         .child(toolbar)
-        .child(content)
-        .child(muted(connection))
+        .child(content);
+    if !s.queue_open
+        && let Some(job) = running
+    {
+        root = root.child(current_job_bar(s, job, waiting));
+    }
+    root.child(muted(connection))
+}
+
+fn capitalized(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn current_job_bar(s: &State, job: &Job, waiting: usize) -> El {
+    let title = s.job_title(job);
+    let action = job
+        .transfer_phase
+        .as_deref()
+        .and_then(transfer_phase_label)
+        .map(str::to_owned)
+        .unwrap_or_else(|| capitalized(&job_action(job)));
+    let detail = if waiting > 0 {
+        format!("{action} · {waiting} waiting")
+    } else {
+        action
+    };
+    let percent = job.percent.clamp(0.0, 100.0);
+    let remaining = job
+        .remaining_seconds
+        .filter(|seconds| *seconds > 0.0)
+        .map(|seconds| format!("{} left", clock_text(seconds)));
+    let accent = tok::accent(0, true);
+    let mut bar = row().h(4.0).radius(2.0).fill(theme().control_track);
+    if percent > 0.0 {
+        bar = bar
+            .child(el().grow(percent as f32).radius(2.0).fill(accent))
+            .child(el().grow((100.0 - percent) as f32));
+    }
+    let mut bar_row = row()
+        .gap(12.0)
+        .items_center()
+        .child(glyph(&icons::ACTIVITY, 18.0, accent))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(title).font(type_::BODY).color(theme().text).truncate())
+                .child(muted(detail)),
+        )
+        .child(row().w(200.0).child(bar))
+        .child(
+            text(format!("{percent:.0}%"))
+                .font(type_::TITLE)
+                .color(accent),
+        );
+    if let Some(remaining) = remaining {
+        bar_row = bar_row.child(muted(remaining));
+    }
+    interactive(
+        bar_row
+            .child(glyph(&icons::CHEVRON_RIGHT, 16.0, theme().text_secondary))
+            .key("current-job-bar")
+            .role("button")
+            .label("Current job · Open queue")
+            .focusable(true)
+            .w_full()
+            .px(14.0)
+            .h(56.0)
+            .radius(10.0)
+            .linear_gradient(0.0, [(0.0, accent.alpha(0.22)), (1.0, accent.alpha(0.07))])
+            .border(1.0, accent.alpha(0.30))
+            .on_press(|s: &mut State| s.open_queue()),
+    )
 }
 
 fn queue(s: &State) -> El {

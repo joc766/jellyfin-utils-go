@@ -157,6 +157,15 @@ mod tests {
     }
 
     #[test]
+    fn bottom_bar_opens_the_queue_for_a_running_job() {
+        let mut app = demo(false);
+        assert!(app.find("current-job-bar").is_some());
+        click(&mut app, "current-job-bar");
+        assert!(app.state.queue_open);
+        assert!(app.find("current-job-bar").is_none());
+    }
+
+    #[test]
     fn library_and_queue_switch_through_the_toolbar() {
         let mut app = demo(false);
         for (key, queue_open) in [("queue", true), ("library", false)] {
