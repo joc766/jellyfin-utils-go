@@ -7,6 +7,7 @@ use media_client::{
     MissingCopies, Movie, Result, Side, Title, TitleFile, Tree,
 };
 use rune::{Pixels, TextEdit, Tx, Waker};
+use rune_kit_core::sortable::SortableState;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
@@ -153,6 +154,8 @@ pub struct State {
     pub active_inspection: Option<String>,
     pub jobs: Load<JobPage>,
     pub queue_posters: Posters,
+    pub queue_sortable: SortableState,
+    pub pending_queue_order: Option<Vec<u64>>,
     pub queue_busy: bool,
     pub queue_error: Option<String>,
     pub confirm_cancel: Option<u64>,
@@ -203,6 +206,8 @@ impl State {
             active_inspection: None,
             jobs: Load::default(),
             queue_posters: Posters::default(),
+            queue_sortable: SortableState::new().cancel_outside_bounds_x(24.0),
+            pending_queue_order: None,
             queue_busy: false,
             queue_error: None,
             confirm_cancel: None,
@@ -758,10 +763,20 @@ impl State {
         }
     }
 
-    pub fn queue_action(&mut self, action: JobAction) {
+    pub fn queue_action(&mut self, action: JobAction) -> bool {
         if self.queue_busy || self.jobs.error.is_some() {
-            return;
+            return false;
         }
+        let pending_order = match &action {
+            JobAction::Reorder { before, after } => {
+                if !waiting_ids(self.jobs.value.as_ref()).eq(before.iter().copied()) {
+                    self.queue_error = Some("Queue changed; try moving the job again.".into());
+                    return false;
+                }
+                Some(after.clone())
+            }
+            _ => None,
+        };
         if self
             .spawn_request(move |client| async move {
                 let result = client.job_action(&action).await;
@@ -769,6 +784,8 @@ impl State {
             })
             .is_some()
         {
+            self.queue_sortable.cancel();
+            self.pending_queue_order = pending_order;
             self.queue_busy = true;
             self.queue_error = None;
             self.confirm_cancel = None;
@@ -777,6 +794,30 @@ impl State {
                 task.abort();
             }
             self.jobs.pending = false;
+            return true;
+        }
+        false
+    }
+
+    pub fn cancellable_job(&self, id: u64) -> Option<&Job> {
+        if self.queue_busy || self.jobs.error.is_some() {
+            return None;
+        }
+        self.jobs.value.as_ref()?.jobs.iter().find(|job| {
+            job.id == id
+                && !job.finished
+                && !job.cleaning_up
+                && matches!(job.status.as_str(), "running" | "queued" | "paused")
+                && job.transfer_phase.as_deref() != Some("publishing")
+        })
+    }
+
+    pub fn confirm_job_cancellation(&mut self, id: u64) {
+        if self.confirm_cancel == Some(id) {
+            self.confirm_cancel = None;
+            if self.cancellable_job(id).is_some() {
+                self.queue_action(JobAction::Cancel(id));
+            }
         }
     }
 
@@ -893,11 +934,31 @@ impl State {
                     }
                 }
                 Update::Jobs(generation, result) if generation == self.job_generation => {
+                    // Rune keeps the source index from the start of the gesture.
+                    if self.queue_sortable.is_held() || self.queue_sortable.is_active() {
+                        match &result {
+                            Ok(page)
+                                if !waiting_ids(self.jobs.value.as_ref())
+                                    .eq(waiting_ids(Some(page))) =>
+                            {
+                                self.queue_sortable.cancel();
+                                self.queue_error =
+                                    Some("Queue changed; try moving the job again.".into());
+                            }
+                            Err(_) => {
+                                self.queue_sortable.cancel();
+                            }
+                            _ => {}
+                        }
+                    }
                     self.jobs.finish(result);
                     self.watch_active();
                     self.load_queue_posters();
                 }
                 Update::JobChange(result, snapshot) => {
+                    if self.pending_queue_order.take().is_some() {
+                        tx.instant();
+                    }
                     self.queue_busy = false;
                     self.queue_error = result.err();
                     self.jobs.finish(snapshot);
@@ -942,6 +1003,13 @@ impl State {
                 }
                 _ => {}
             }
+        }
+        if self
+            .confirm_cancel
+            .is_some_and(|id| self.cancellable_job(id).is_none())
+        {
+            self.confirm_cancel = None;
+            changed = true;
         }
         if self.runtime.is_some() {
             if Instant::now() >= self.next_jobs && !self.jobs.pending && !self.queue_busy {
@@ -1069,5 +1137,146 @@ impl State {
                 check: None,
             }],
         });
+    }
+}
+
+pub fn waiting_jobs(page: &JobPage) -> impl Iterator<Item = &Job> {
+    page.jobs
+        .iter()
+        .filter(|job| !job.finished && job.status == "queued")
+}
+
+fn waiting_ids(page: Option<&JobPage>) -> impl Iterator<Item = u64> {
+    page.into_iter().flat_map(waiting_jobs).map(|job| job.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Key, KeyEvent, Mods};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    fn queue_fixture() -> (State, TcpListener) {
+        let runtime = Runtime::new().unwrap();
+        let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let mut state = State::new();
+        state.fixture(true);
+        state.client =
+            Some(Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap());
+        state.runtime = Some(runtime);
+        state.waker = Some(std::sync::Arc::new(|| {}));
+        (state, listener)
+    }
+
+    #[test]
+    fn enter_in_the_cancel_dialog_starts_the_cancellation() {
+        let (state, _listener) = queue_fixture();
+        let mut app =
+            rune::Runtime::new(state, crate::view::app, (960.0, 800.0), Env::new(true, 1.0));
+        app.frame(0.0);
+        let (x, y) = app.find("cancel-217").unwrap();
+        app.pointer_down(x, y);
+        app.pointer_up(x, y);
+        app.frame(1.0 / 60.0);
+        assert_eq!(app.state.confirm_cancel, Some(217));
+        assert!(!app.state.queue_busy);
+
+        app.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        app.frame(1.0 / 60.0);
+        assert!(app.state.confirm_cancel.is_none());
+        assert!(app.state.queue_busy);
+    }
+
+    #[test]
+    fn dragging_a_waiting_job_snaps_into_place_before_the_server_replies() {
+        let (mut state, listener) = queue_fixture();
+        let jobs = &mut state.jobs.value.as_mut().unwrap().jobs;
+        for (id, status) in [
+            (218, "queued"),
+            (219, "queued"),
+            (220, "queued"),
+            (221, "paused"),
+        ] {
+            let mut job = jobs[0].clone();
+            job.id = id;
+            job.status = status.into();
+            jobs.push(job);
+        }
+
+        let mut app =
+            rune::Runtime::new(state, crate::view::app, (960.0, 800.0), Env::new(true, 1.0));
+        app.frame(0.0);
+        assert!(app.find("reorder-217").is_none());
+        assert!(app.find("reorder-221").is_none());
+        assert!(app.find("down-218").is_some());
+        let (x, y) = app.find("reorder-218").unwrap();
+        let (_, target_y) = app.find("job-220").unwrap();
+        app.pointer_down(x, y);
+        app.frame(1.0 / 60.0);
+        app.pointer_move(x, (y + target_y) / 2.0);
+        app.frame(1.0 / 60.0);
+        app.pointer_move(x, target_y + 25.0);
+        app.frame(1.0 / 60.0);
+        assert!(app.state.queue_sortable.is_active());
+        assert!(!app.state.queue_busy);
+        app.pointer_up(x, target_y + 25.0);
+        app.frame(1.0 / 60.0);
+        assert!(app.state.queue_busy);
+        let committed = ["job-219", "job-220", "job-218"].map(|key| app.find(key).unwrap());
+        assert!(committed[0].1 < committed[1].1 && committed[1].1 < committed[2].1);
+        assert!(app.find("reorder-218").is_some());
+        assert!(app.find("cancel-217").is_some());
+        for _ in 0..10 {
+            app.frame(1.0 / 60.0);
+            assert_eq!(
+                ["job-219", "job-220", "job-218"].map(|key| app.find(key).unwrap()),
+                committed
+            );
+        }
+
+        app.state.runtime.as_ref().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut request = BufReader::new(stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(request.read_line(&mut headers).await.unwrap(), 0);
+                }
+                assert!(headers.starts_with("PUT /api/v1/jobs/order HTTP/1.1\r\n"));
+                let expected = br#"{"after":[219,220,218],"before":[218,219,220]}"#;
+                let mut body = vec![0; expected.len()];
+                request.read_exact(&mut body).await.unwrap();
+                assert_eq!(body, expected);
+            })
+            .await
+            .unwrap();
+        });
+
+        let mut jobs = app.state.jobs.value.as_ref().unwrap().jobs.clone();
+        let moved = jobs.remove(1);
+        jobs.insert(3, moved);
+        app.state
+            .send
+            .send(Update::JobChange(
+                Ok(()),
+                Ok(JobPage {
+                    jobs,
+                    next_before_id: None,
+                }),
+            ))
+            .unwrap();
+        app.update(|s, tx| {
+            s.poll(0.0, tx);
+        });
+        app.frame(1.0 / 60.0);
+        assert!(!app.state.queue_busy);
+        assert_eq!(
+            ["job-219", "job-220", "job-218"].map(|key| app.find(key).unwrap()),
+            committed
+        );
     }
 }

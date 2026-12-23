@@ -6,5 +6,6 @@ edition.workspace = true
 [dependencies]
 media-client = { path = "../media-client" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "d2a013388cea7e5d9e11986ecf7d385a30f89bba", default-features = false, features = ["accessibility", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "jpeg", "macos-media", "media", "metal-backend", "metal-wgsl-compiler", "png", "text-edit", "text-full", "virtual-list", "webp"] }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "d2a013388cea7e5d9e11986ecf7d385a30f89bba", default-features = false, features = ["sortable"] }
 tokio.workspace = true
 time = { version = "0.3", features = ["formatting", "macros"] }

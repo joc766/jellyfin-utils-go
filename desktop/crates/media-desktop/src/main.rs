@@ -133,7 +133,7 @@ fn fixture_details() -> media_client::FileInfo {
 mod tests {
     use super::*;
     use media_client::{Kind, Side, Tree};
-    use rune::{Env, Runtime};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
     fn demo(queue: bool) -> Runtime<State> {
         let mut state = State::new();
@@ -311,11 +311,31 @@ mod tests {
     }
 
     #[test]
-    fn cancel_requires_a_separate_confirmation() {
+    fn cancel_confirmation_keeps_the_card_in_place_and_escape_dismisses_it() {
         let mut app = demo(true);
+        let card_rect = |app: &Runtime<State>| {
+            app.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("job-217"))
+                .unwrap()
+                .rect
+        };
+        let original = card_rect(&app);
         click(&mut app, "cancel-217");
         assert_eq!(app.state.confirm_cancel, Some(217));
         assert!(!app.state.queue_busy);
+        assert_eq!(card_rect(&app), original);
+        assert!(app.find("confirm-cancel").is_some());
+
+        app.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        app.frame(1.0 / 60.0);
+        assert!(app.state.confirm_cancel.is_none());
+        assert_eq!(card_rect(&app), original);
+
+        click(&mut app, "cancel-217");
         click(&mut app, "keep-job");
         assert!(app.state.confirm_cancel.is_none());
     }

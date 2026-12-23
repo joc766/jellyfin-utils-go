@@ -60,6 +60,12 @@ pub static ARROW_DOWN: Icon = Icon {
     body: r#"<path d="M12 5v14m-6-6 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static GRIP: Icon = Icon {
+    name: "mm-grip",
+    view: 24.0,
+    body: r#"<path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/>"#,
+};
+
 pub static REFRESH: Icon = Icon {
     name: "mm-refresh",
     view: 24.0,

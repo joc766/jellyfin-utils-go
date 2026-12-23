@@ -5,12 +5,17 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use media_client::{Job, JobAction, Kind};
 use rune::tok::{self, Theme, type_};
 use rune::{
-    Color, Cursor, Curve, Cx, Easing, El, Icon, LineCap, Path, ScrollSpec, Shape, SurfaceFit,
-    canvas, col, el, row, text,
+    Color, Cursor, Curve, Cx, Easing, El, Icon, Key, LineCap, Path, ScrollSpec, Shape, SurfaceFit,
+    Tx, canvas, col, el, row, text,
 };
+use rune_kit_core::sortable::{SortableItem, SortableList, watch_scroll_viewport};
+use rune_kit_core::{Dialog, Kit};
 
 use crate::icons;
-use crate::state::{Load, State, job_folder};
+use crate::state::{Load, State, job_folder, waiting_jobs};
+
+const JOB_LIST: &str = "job-list";
+const WAITING_LIST: &str = "waiting-jobs";
 
 pub fn theme() -> Theme {
     tok::theme(true)
@@ -64,12 +69,7 @@ pub fn glyph(icon: &'static Icon, size: f32, color: Color) -> El {
     rune::icon(icon, size).color(color)
 }
 
-fn button_box(
-    key: impl Into<String>,
-    label: impl Into<String>,
-    selected: bool,
-    action: impl Fn(&mut State) + 'static,
-) -> El {
+fn button_box(key: impl Into<String>, label: impl Into<String>, selected: bool) -> El {
     let t = theme();
     el().key(key.into())
         .role("button")
@@ -83,7 +83,6 @@ fn button_box(
         } else {
             t.control_track
         })
-        .on_press(action)
 }
 
 pub fn button(
@@ -94,7 +93,8 @@ pub fn button(
 ) -> El {
     let label = label.into();
     interactive(
-        button_box(key, label.clone(), selected, action)
+        button_box(key, label.clone(), selected)
+            .on_press(action)
             .px(10.0)
             .child(body(label)),
     )
@@ -106,8 +106,12 @@ pub fn icon_button(
     icon: &'static Icon,
     action: impl Fn(&mut State) + 'static,
 ) -> El {
+    icon_button_box(key, label, icon).on_press(action)
+}
+
+fn icon_button_box(key: impl Into<String>, label: impl Into<String>, icon: &'static Icon) -> El {
     interactive(
-        button_box(key, label, false, action)
+        button_box(key, label, false)
             .size(32.0, 32.0)
             .center()
             .child(glyph(icon, 16.0, theme().text)),
@@ -123,7 +127,8 @@ pub fn icon_text_button(
 ) -> El {
     let label = label.into();
     interactive(
-        button_box(key, label.clone(), selected, action)
+        button_box(key, label.clone(), selected)
+            .on_press(action)
             .px(10.0)
             .gap(6.0)
             .child(glyph(icon, 15.0, theme().text))
@@ -224,7 +229,58 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
     {
         root = root.child(current_job_bar(s, job, waiting));
     }
-    root.child(muted(connection))
+    let mut layer = Vec::new();
+    if s.queue_open
+        && !s.history_open
+        && let Some(job) = s.confirm_cancel.and_then(|id| s.cancellable_job(id))
+    {
+        cancel_job_dialog(s, job, &mut layer);
+    }
+    rune_kit_core::root(root.child(muted(connection)), layer)
+}
+
+fn cancel_job_dialog(s: &State, job: &Job, layer: &mut Vec<El>) {
+    let id = job.id;
+    let impact = if job.can_pause {
+        "The partial transfer will be discarded."
+    } else {
+        "The job will stop. A running rip can discard its partial file."
+    };
+    Dialog::alert("cancel-job-dialog", format!("Cancel job #{id}?"))
+        .open(true)
+        .fit()
+        .close_button(false)
+        .focus_return(format!("cancel-{id}"))
+        .on_close(|s: &mut State| s.confirm_cancel = None)
+        .on_key(move |s: &mut State, event, _| {
+            if event.key == Key::Enter {
+                s.confirm_job_cancellation(id);
+                return true;
+            }
+            false
+        })
+        .child(
+            col()
+                .gap(8.0)
+                .child(heading(s.job_title(job)))
+                .child(text(impact).font(type_::BODY).color(theme().text)),
+        )
+        .footer(
+            row()
+                .gap(6.0)
+                .child(button("keep-job", "Keep job", false, |s| {
+                    s.confirm_cancel = None
+                }))
+                .child(button(
+                    "confirm-cancel",
+                    "Confirm cancellation",
+                    true,
+                    move |s| {
+                        s.confirm_job_cancellation(id);
+                    },
+                )),
+        )
+        .build(&Kit::neutral(true), layer);
 }
 
 fn capitalized(value: &str) -> String {
@@ -330,12 +386,12 @@ fn queue(s: &State) -> El {
         if let Some(error) = &s.queue_error {
             pane = pane.child(body(error));
         }
-        if s.queue_busy {
+        if s.queue_busy && s.pending_queue_order.is_none() {
             pane = pane.child(muted("Updating queue…"));
         }
     }
     let mut list = col()
-        .key("job-list")
+        .key(JOB_LIST)
         .grow(1.0)
         .min_h(0.0)
         .gap(5.0)
@@ -352,70 +408,114 @@ fn queue(s: &State) -> El {
                 }));
             }
         } else {
-            let waiting: Arc<[u64]> = page
-                .jobs
-                .iter()
-                .filter(|job| job.status == "queued")
-                .map(|job| job.id)
-                .collect();
-            let enabled = !s.queue_busy && s.jobs.error.is_none();
-            for (heading, statuses) in [
-                ("Running", &["running"][..]),
-                ("Waiting", &["queued"][..]),
-                (
-                    "Paused and stopping",
-                    &["paused", "pausing", "cancelling"][..],
-                ),
-            ] {
+            let mut waiting_rows: Vec<_> = waiting_jobs(page).collect();
+            if let Some(order) = &s.pending_queue_order {
+                waiting_rows.sort_by_cached_key(|job| {
+                    order
+                        .iter()
+                        .position(|&id| id == job.id)
+                        .unwrap_or(order.len())
+                });
+            }
+            let waiting: Arc<[u64]> = waiting_rows.iter().map(|job| job.id).collect();
+            let group = |list: El, heading, statuses: &[&str]| {
                 let mut group = page
                     .jobs
                     .iter()
                     .filter(|job| !job.finished && statuses.contains(&job.status.as_str()))
                     .peekable();
                 if group.peek().is_some() {
-                    list = list.child(body(heading)).children(group.map(|job| {
-                        queue_row(s, job, &waiting, enabled, s.confirm_cancel == Some(job.id))
-                    }));
+                    list.child(body(heading))
+                        .children(group.map(|job| queue_row(s, job, &waiting)))
+                } else {
+                    list
                 }
+            };
+            list = group(list, "Running", &["running"]);
+            if !waiting.is_empty() {
+                let items = waiting_rows
+                    .into_iter()
+                    .map(|job| waiting_item(s, job, &waiting));
+                let order = waiting.clone();
+                let sortable = SortableList::new(WAITING_LIST)
+                    .label("Waiting jobs")
+                    .gap(5.0)
+                    .scroll_viewport_key(JOB_LIST)
+                    .state(&s.queue_sortable, |s: &mut State| &mut s.queue_sortable)
+                    .items(items)
+                    .on_move_tx(move |s, movement, tx| {
+                        if let Ok(id) = movement.item_id.parse()
+                            && order.get(movement.from_index) == Some(&id)
+                            && movement.to_index < order.len()
+                        {
+                            move_waiting_job(s, &order, movement.from_index, movement.to_index, tx);
+                        }
+                    })
+                    .build(&Kit::neutral(true))
+                    .max_w(900.0);
+                list = list.child(body("Waiting")).child(sortable);
             }
+            list = group(
+                list,
+                "Paused and stopping",
+                &["paused", "pausing", "cancelling"],
+            );
             if page.jobs.iter().all(|job| job.finished) {
                 list = list.child(muted("No active or waiting jobs"));
             }
         }
     }
-    pane.child(list)
+    pane.child(watch_scroll_viewport(list, WAITING_LIST))
 }
 
-fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirming: bool) -> El {
-    if !enabled || job.cleaning_up || matches!(job.status.as_str(), "pausing" | "cancelling") {
+fn waiting_item(s: &State, job: &Job, waiting: &Arc<[u64]>) -> SortableItem {
+    let id = job.id;
+    let title = s.job_title(job);
+    let card = queue_row(s, job, waiting);
+    if waiting.len() < 2 {
+        return SortableItem::new(id.to_string(), title, card).draggable(false);
+    }
+    let card = card.pl(44.0);
+    if s.jobs.error.is_some() || job.cleaning_up {
+        return SortableItem::new(id.to_string(), title, card).draggable(false);
+    }
+    let grip = interactive(
+        el().key(format!("reorder-{id}"))
+            .role("button")
+            .label(format!("Reorder {title}"))
+            .disabled(s.queue_busy)
+            .absolute(8.0, 12.0)
+            .size(28.0, 32.0)
+            .radius(7.0)
+            .center()
+            .child(glyph(&icons::GRIP, 17.0, theme().text_secondary)),
+    )
+    .cursor(Cursor::Grab);
+    SortableItem::with_handle(id.to_string(), title, move |handle| {
+        card.child(handle.bind(grip))
+    })
+    .draggable(!s.queue_busy)
+}
+
+fn move_waiting_job(s: &mut State, waiting: &[u64], from: usize, to: usize, tx: &mut Tx) {
+    let before = waiting.to_vec();
+    let mut after = before.clone();
+    let id = after.remove(from);
+    after.insert(to, id);
+    if s.queue_action(JobAction::Reorder { before, after }) {
+        tx.instant();
+    }
+}
+
+fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>) -> El {
+    if s.jobs.error.is_some()
+        || job.cleaning_up
+        || matches!(job.status.as_str(), "pausing" | "cancelling")
+    {
         return job_row(s, job);
     }
     let id = job.id;
     let interruptible = job.transfer_phase.as_deref() != Some("publishing");
-    if confirming && interruptible {
-        let impact = if job.can_pause {
-            "The partial transfer will be discarded."
-        } else {
-            "The job will stop. A running rip can discard its partial file."
-        };
-        let confirm = col()
-            .gap(6.0)
-            .child(body(format!("Cancel job #{id}? {impact}")))
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(button("keep-job", "Keep job", false, |s| {
-                        s.confirm_cancel = None
-                    }))
-                    .child(button(
-                        "confirm-cancel",
-                        "Confirm cancellation",
-                        false,
-                        move |s| s.queue_action(JobAction::Cancel(id)),
-                    )),
-            );
-        return job_card(s, job, None, Some(confirm));
-    }
     let mut controls = row().gap(6.0);
     if let Some(i) = waiting.iter().position(|&queued| queued == id) {
         for (other, key, label, icon) in [
@@ -429,44 +529,57 @@ fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>, enabled: bool, confirmi
         ] {
             if let Some(other) = other {
                 let waiting = waiting.clone();
-                controls = controls.child(icon_button(
-                    format!("{key}-{id}"),
-                    format!("{label} #{id}"),
-                    icon,
-                    move |s| {
-                        let before = waiting.to_vec();
-                        let mut after = before.clone();
-                        after.swap(i, other);
-                        s.queue_action(JobAction::Reorder { before, after });
-                    },
-                ));
+                controls = controls.child(
+                    icon_button_box(format!("{key}-{id}"), format!("{label} #{id}"), icon)
+                        .disabled(s.queue_busy)
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            move_waiting_job(s, &waiting, i, other, tx);
+                        }),
+                );
             }
         }
     }
     if job.status == "paused" {
-        controls = controls.child(icon_button(
-            format!("resume-{id}"),
-            format!("Resume job #{id}"),
-            &icons::PLAY,
-            move |s| s.queue_action(JobAction::Resume(id)),
-        ));
+        controls = controls.child(
+            icon_button(
+                format!("resume-{id}"),
+                format!("Resume job #{id}"),
+                &icons::PLAY,
+                move |s| {
+                    s.queue_action(JobAction::Resume(id));
+                },
+            )
+            .disabled(s.queue_busy),
+        );
     } else if job.can_pause && interruptible {
-        controls = controls.child(icon_button(
-            format!("pause-{id}"),
-            format!("Pause job #{id}"),
-            &icons::PAUSE,
-            move |s| s.queue_action(JobAction::Pause(id)),
-        ));
+        controls = controls.child(
+            icon_button(
+                format!("pause-{id}"),
+                format!("Pause job #{id}"),
+                &icons::PAUSE,
+                move |s| {
+                    s.queue_action(JobAction::Pause(id));
+                },
+            )
+            .disabled(s.queue_busy),
+        );
     }
     if interruptible {
-        controls = controls.child(icon_button(
-            format!("cancel-{id}"),
-            format!("Cancel job #{id}"),
-            &icons::CLOSE,
-            move |s| s.confirm_cancel = Some(id),
-        ));
+        controls = controls.child(
+            icon_button(
+                format!("cancel-{id}"),
+                format!("Cancel job #{id}"),
+                &icons::CLOSE,
+                move |s| {
+                    if s.cancellable_job(id).is_some() {
+                        s.confirm_cancel = Some(id);
+                    }
+                },
+            )
+            .disabled(s.queue_busy),
+        );
     }
-    job_card(s, job, Some(controls), None)
+    job_card(s, job, Some(controls))
 }
 
 fn metric(label: &'static str, value: String) -> El {
@@ -483,7 +596,7 @@ fn metric(label: &'static str, value: String) -> El {
         )
 }
 
-fn job_card(s: &State, job: &Job, actions: Option<El>, confirm: Option<El>) -> El {
+fn job_card(s: &State, job: &Job, actions: Option<El>) -> El {
     let body = row()
         .w_full()
         .gap(12.0)
@@ -491,23 +604,18 @@ fn job_card(s: &State, job: &Job, actions: Option<El>, confirm: Option<El>) -> E
         .min_w(0.0)
         .child(job_poster(s, job))
         .child(job_content(s, job, actions));
-    let mut card = col()
+    col()
         .key(format!("job-{}", job.id))
         .w_full()
         .max_w(900.0)
-        .gap(9.0)
         .padding(12.0)
         .radius(8.0)
         .fill(theme().control_track)
-        .child(body);
-    if let Some(confirm) = confirm {
-        card = card.child(confirm);
-    }
-    card
+        .child(body)
 }
 
 fn job_row(s: &State, job: &Job) -> El {
-    job_card(s, job, None, None)
+    job_card(s, job, None)
 }
 
 fn job_poster(s: &State, job: &Job) -> El {
