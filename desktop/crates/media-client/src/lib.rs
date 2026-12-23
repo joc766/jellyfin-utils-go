@@ -298,7 +298,7 @@ pub struct JobPage {
     pub next_before_id: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: u64,
@@ -321,7 +321,7 @@ pub struct Job {
     pub encode_pass: Option<u8>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct JobMedia {
     pub folder: Option<String>,

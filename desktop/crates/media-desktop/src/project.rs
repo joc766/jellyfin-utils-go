@@ -7,8 +7,8 @@ use crate::library::{image, search_field, tree_name, version_tabs};
 use crate::player::Preview;
 use crate::state::{Inspection, Project, State};
 use crate::view::{
-    body, button, glyph, heading, icon_button, icon_text_button, interactive, job_action, job_ring,
-    job_summary, load_status, muted, size, theme,
+    body, button, glyph, heading, icon_button, icon_text_button, interactive, job_ring,
+    load_status, muted, size, theme,
 };
 
 pub fn page(s: &State, project: &Project) -> El {
@@ -138,23 +138,19 @@ fn file_paths(s: &State, file: &TitleFile) -> Option<(String, String, String)> {
     Some((local_root, local_path, remote_path))
 }
 
-fn file_job<'a>(s: &'a State, file: &TitleFile, side: Side) -> Option<&'a Job> {
-    let (local_root, local_path, remote_path) = file_paths(s, file)?;
-    let mut fallback = None;
-    for job in s.jobs.value.iter().flat_map(|page| &page.jobs) {
-        if job.finished {
-            continue;
-        }
-        if job_location(job, file, &local_root, &local_path, &remote_path) == Some(side) {
-            if job.status != "queued" {
-                return Some(job);
-            }
-            if fallback.is_none() {
-                fallback = Some(job);
-            }
-        }
-    }
-    fallback
+fn file_jobs<'a>(s: &'a State, file: &TitleFile, side: Side) -> Vec<&'a Job> {
+    let Some((local_root, local_path, remote_path)) = file_paths(s, file) else {
+        return Vec::new();
+    };
+    s.jobs
+        .value
+        .iter()
+        .flat_map(|page| &page.jobs)
+        .filter(|job| {
+            !job.finished
+                && job_location(job, file, &local_root, &local_path, &remote_path) == Some(side)
+        })
+        .collect()
 }
 
 fn job_location(
@@ -391,59 +387,100 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
                 "No copy"
             }));
     };
-    let tag = copy.tag.as_ref();
-    let mut descriptors = vec![tree_name(file.tree).to_owned(), size(copy.bytes)];
-    if let Some(height) = tag.and_then(|tag| tag.height).filter(|height| *height != 0) {
-        descriptors.push(format!("{height}p"));
-    }
-    if let Some(version) = tag
-        .and_then(|tag| tag.version.as_deref())
-        .filter(|version| !version.is_empty())
-    {
-        descriptors.push(version.to_owned());
-    }
     let copy_target = copy.clone();
     let title = label.to_owned();
     let info_key = match side {
         Side::Local => "info-local",
         Side::Remote => "info-remote",
     };
-    let job = file_job(s, file, side);
+    let jobs = file_jobs(s, file, side);
+    let active_job = jobs.iter().copied().find(|job| job.status != "queued");
+    let queued = jobs.iter().filter(|job| job.status == "queued").count();
     let mut header = row()
         .items_center()
-        .gap(7.0)
+        .gap(6.0)
         .child(glyph(side_icon, 15.0, theme().text_secondary))
-        .child(body(side.to_string()).grow(1.0));
-    if let Some(job) = job {
-        header = header.child(job_ring(s, job, 26.0));
+        .child(body(side.to_string()));
+    if queued > 0 {
+        header = header.child(interactive(
+            el().key(format!("queued-{side}-{}", file.id))
+                .role("button")
+                .label(format!("{queued} queued · Open queue"))
+                .focusable(true)
+                .px(6.0)
+                .h(20.0)
+                .items_center()
+                .radius(10.0)
+                .fill(theme().control_track)
+                .on_press(|s: &mut State| s.open_queue())
+                .child(
+                    text(format!("{queued} queued"))
+                        .font(type_::LABEL)
+                        .color(tok::accent(0, true)),
+                ),
+        ));
+    }
+    header = header.child(el().grow(1.0));
+    let body_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(header)
+        .child(muted(if copy.name.is_empty() {
+            &file.name
+        } else {
+            &copy.name
+        }))
+        .child(muted(size(copy.bytes)))
+        .children(copy.vmaf.iter().map(|score| {
+            muted(format!(
+                "VMAF {:.2} · {}",
+                score.score,
+                if score.full { "Full" } else { "Sample" }
+            ))
+        }));
+    let mut card = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(10.0)
+        .items_center()
+        .radius(7.0)
+        .fill(theme().bg)
+        .child(body_col);
+    if let Some(job) = active_job {
+        card = card.child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(job_ring(s, job, 28.0))
+                .child(muted(task_word(job))),
+        );
     }
     interactive(
-        panel
-            .key(info_key)
+        card.key(info_key)
             .role("button")
             .label(format!("Open file information · {side} · {label}"))
             .focusable(true)
-            .on_press(move |s: &mut State| s.inspect(title.clone(), side, copy_target.clone()))
-            .child(header)
-            .child(muted(if copy.name.is_empty() {
-                &file.name
-            } else {
-                &copy.name
-            }))
-            .child(muted(descriptors.join(" · ")))
-            .children(job.map(|job| {
-                text(format!("{} · {}", job_action(job), job_summary(job)))
-                    .color(theme().text_secondary)
-                    .wrap()
-            }))
-            .children(copy.vmaf.iter().map(|score| {
-                muted(format!(
-                    "VMAF {:.2} · {}",
-                    score.score,
-                    if score.full { "Full" } else { "Sample" }
-                ))
-            })),
+            .on_press(move |s: &mut State| s.inspect(title.clone(), side, copy_target.clone())),
     )
+}
+
+fn task_word(job: &Job) -> &'static str {
+    match job.media.as_ref().and_then(|media| media.kind.as_deref()) {
+        Some("download") => "download",
+        Some("transfer") => "upload",
+        Some("vmaf") => "vmaf",
+        _ if job
+            .media
+            .as_ref()
+            .and_then(|media| media.input.as_deref())
+            .is_some() =>
+        {
+            "compress"
+        }
+        _ => "task",
+    }
 }
 
 pub fn file_info(s: &State, info: &Inspection) -> El {

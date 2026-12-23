@@ -257,6 +257,35 @@ mod tests {
     }
 
     #[test]
+    fn queued_badge_opens_the_queue_without_opening_file_info() {
+        let mut state = State::new();
+        state.fixture_project();
+        if let Some(page) = state.jobs.value.as_mut() {
+            let mut running = page.jobs[0].clone();
+            running.can_pause = true;
+            if let Some(media) = running.media.as_mut() {
+                media.kind = Some("vmaf".into());
+            }
+            let mut queued = running.clone();
+            queued.id = 218;
+            queued.status = "queued".into();
+            queued.percent = 0.0;
+            queued.label = "VMAF · queued".into();
+            page.jobs[0] = running;
+            page.jobs.push(queued);
+        }
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut app = Runtime::new(state, view::app, (1000.0, 760.0), env);
+        app.frame(0.0);
+        click(&mut app, "queued-Local drive-compressed/example");
+        assert!(app.state.queue_open);
+        assert!(app.state.inspections.is_empty());
+    }
+
+    #[test]
     fn queue_title_opens_its_project() {
         let mut app = demo(true);
         let (x, y) = app.find("job-title-217").unwrap();
