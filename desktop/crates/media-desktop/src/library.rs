@@ -268,13 +268,6 @@ fn card(s: &State, side: Side, title: &Title) -> El {
             labels = labels.child(muted(format!("{} local", size(bytes))));
         }
     }
-    if let [score] = title.vmaf.as_slice() {
-        labels = labels.child(muted(format!(
-            "VMAF {:.2} · {}",
-            score.score,
-            if score.full { "Full" } else { "Sample" }
-        )));
-    }
     let poster = s.shelf(side).posters.get(&title.folder);
     let open = title.clone();
     interactive(
