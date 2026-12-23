@@ -246,7 +246,11 @@ fn current_job_bar(s: &State, job: &Job, waiting: usize) -> El {
         .filter(|seconds| *seconds > 0.0)
         .map(|seconds| format!("{} left", clock_text(seconds)));
     let accent = tok::accent(0, true);
-    let mut bar = row().h(4.0).radius(2.0).fill(theme().control_track);
+    let mut bar = row()
+        .w(200.0)
+        .h(4.0)
+        .radius(2.0)
+        .fill(theme().control_track);
     if percent > 0.0 {
         bar = bar
             .child(el().grow(percent as f32).radius(2.0).fill(accent))
@@ -264,7 +268,7 @@ fn current_job_bar(s: &State, job: &Job, waiting: usize) -> El {
                 .child(text(title).font(type_::BODY).color(theme().text).truncate())
                 .child(muted(detail)),
         )
-        .child(row().w(200.0).child(bar))
+        .child(bar)
         .child(
             text(format!("{percent:.0}%"))
                 .font(type_::TITLE)
