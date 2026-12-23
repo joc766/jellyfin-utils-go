@@ -114,6 +114,8 @@ func (s server) v1Routes(legacy *http.ServeMux) http.Handler {
 	mux.HandleFunc("GET /jobs/{id}", s.v1Job)
 	mux.HandleFunc("GET /jobs/{id}/events", s.v1JobEvents)
 	mux.HandleFunc("GET /library/title", s.titleDetail)
+	mux.HandleFunc("POST /library/scan", s.libraryVideos)
+	mux.HandleFunc("GET /library/videos", s.libraryVideos)
 	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
 		w.Write(openAPI)
@@ -147,7 +149,8 @@ func (s server) v1Routes(legacy *http.ServeMux) http.Handler {
 			r.URL.Path == "/queue", strings.HasPrefix(r.URL.Path, "/queue/"),
 			r.URL.Path == "/preview", r.URL.Path == "/progress", r.URL.Path == "/tasks", strings.HasPrefix(r.URL.Path, "/tasks/"):
 			http.NotFound(w, r)
-		case r.URL.Path == "/jobs", strings.HasPrefix(r.URL.Path, "/jobs/"), r.URL.Path == "/library/title", r.URL.Path == "/openapi.yaml":
+		case r.URL.Path == "/jobs", strings.HasPrefix(r.URL.Path, "/jobs/"), r.URL.Path == "/library/title",
+			r.URL.Path == "/library/scan", r.URL.Path == "/library/videos", r.URL.Path == "/openapi.yaml":
 			mux.ServeHTTP(w, r)
 		default:
 			legacy.ServeHTTP(w, r)

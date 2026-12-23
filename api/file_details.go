@@ -200,7 +200,31 @@ func detailedProbe(ctx context.Context, filename string) (json.RawMessage, error
 	if err != nil {
 		return nil, fmt.Errorf("ffprobe: %w", err)
 	}
+	if !json.Valid(data) {
+		return nil, fmt.Errorf("invalid ffprobe response")
+	}
 	return data, nil
+}
+
+// Keep both revision checks and the probe in a single SSH request.
+func (p transferPlan) remoteProbe(ctx context.Context, base, revision string) (json.RawMessage, error) {
+	out, err := p.ssh(ctx, nil, remotePathCheck+`
+check_revision() {
+  check_path "$1" "$2"
+  [ "$(find "$1" -maxdepth 0 -type f -printf '%s:%T@:%i')" = "$3" ] ||
+    { echo 'remote file changed during inspection' >&2; exit 1; }
+}
+check_revision "$1" "$2" "$3"
+ffprobe -v error -protocol_whitelist file -show_entries "$4" -of json "$1"
+check_revision "$1" "$2" "$3"
+`, p.Destination, base, revision, probeEntries)
+	if err != nil {
+		return nil, err
+	}
+	if !json.Valid([]byte(out)) {
+		return nil, fmt.Errorf("invalid ffprobe response")
+	}
+	return json.RawMessage(out), nil
 }
 
 func (s server) inspectFile(w http.ResponseWriter, r *http.Request) {
@@ -239,22 +263,10 @@ func (s server) inspectDetails(ctx context.Context, rel string, remote, runProbe
 		}
 		result.transferFile = file
 		if runProbe {
-			out, err := p.ssh(ctx, nil, remotePathCheck+`
-check_path "$1" "$2"
-test -f "$1"
-exec ffprobe -v error -protocol_whitelist file -show_entries "$3" -of json "$1"
-`, p.Destination, base, probeEntries)
+			result.Probe, err = p.remoteProbe(ctx, base, file.Revision)
 			if err != nil {
 				return result, err
 			}
-			current, err := p.remoteFile(ctx, base)
-			if err != nil || current.Revision != file.Revision {
-				return result, fmt.Errorf("remote file changed during inspection")
-			}
-			if !json.Valid([]byte(out)) {
-				return result, fmt.Errorf("invalid ffprobe response")
-			}
-			result.Probe = json.RawMessage(out)
 			err = s.catalog.saveFileDetails(location, file.Revision, result.Probe, nil)
 			if err != nil {
 				return result, err
