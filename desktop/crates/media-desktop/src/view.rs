@@ -435,11 +435,20 @@ fn job_poster(s: &State, job: &Job) -> El {
 fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
     let percent = job.percent.clamp(0.0, 100.0);
     let title = s.job_title(job);
-    let action = job_action(job);
-    let subtitle = match job.transfer_phase.as_deref().and_then(transfer_phase_label) {
-        Some(phase) => format!("{action} · {phase} · #{}", job.id),
-        None => format!("{action} · #{}", job.id),
-    };
+    let phase = (!job.finished)
+        .then(|| job.transfer_phase.as_deref().and_then(transfer_phase_label))
+        .flatten();
+    let action_badge = el()
+        .px(8.0)
+        .h(21.0)
+        .items_center()
+        .radius(10.5)
+        .fill(tok::accent(0, true).alpha(0.18))
+        .child(
+            text(job_action(job).to_uppercase())
+                .font(type_::LABEL)
+                .color(tok::accent(0, true)),
+        );
     let title_el = if let Some((target_title, side, target_kind)) = s.job_target(job) {
         el().key(format!("job-title-{}", job.id))
             .role("button")
@@ -481,43 +490,38 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
             size(job.transfer_total_bytes)
         ))
     });
-    let mut card = col().grow(1.0).min_w(0.0).gap(6.0);
-    if job.finished {
-        card = card
+    let mut card = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .min_w(0.0)
+                .child(title_el)
+                .child(action_badge),
+        )
+        .children(phase.map(muted));
+    let mut bar = row().grow(1.0).h(4.0).radius(2.0).fill(theme().bg);
+    if percent > 0.0 {
+        bar = bar
             .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .min_w(0.0)
-                    .child(title_el)
-                    .child(percent_el),
+                el().grow(percent as f32)
+                    .radius(2.0)
+                    .fill(tok::accent(0, true)),
             )
-            .child(muted(subtitle));
-    } else {
-        let mut bar = row().grow(1.0).h(4.0).radius(2.0).fill(theme().bg);
-        if percent > 0.0 {
-            bar = bar
-                .child(
-                    el().grow(percent as f32)
-                        .radius(2.0)
-                        .fill(tok::accent(0, true)),
-                )
-                .child(el().grow((100.0 - percent) as f32));
-        }
-        card = card
-            .child(row().w_full().items_center().min_w(0.0).child(title_el))
-            .child(muted(subtitle))
-            .children(byte_progress.clone())
-            .child(
-                row()
-                    .w_full()
-                    .gap(10.0)
-                    .items_center()
-                    .child(bar)
-                    .child(percent_el),
-            );
+            .child(el().grow((100.0 - percent) as f32));
     }
+    card = card.children(byte_progress).child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(bar)
+            .child(percent_el),
+    );
     let remaining = if job.finished {
         "—".to_owned()
     } else if let Some(seconds) = job.remaining_seconds.filter(|seconds| *seconds > 0.0) {
@@ -551,9 +555,6 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
                 ),
         )
     };
-    if job.finished {
-        card = card.children(byte_progress);
-    }
     let mut stats = row()
         .w_full()
         .gap(14.0)
@@ -573,10 +574,15 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
 
 pub fn job_action(job: &Job) -> String {
     match job.media.as_ref().and_then(|media| media.kind.as_deref()) {
-        Some("download") => "Download from Jellyfin".into(),
-        Some("transfer") => "Send to Jellyfin".into(),
-        Some("vmaf") => "VMAF test".into(),
-        _ => job.label.split(" · ").next().unwrap_or("Job").to_owned(),
+        Some("download") => "download".into(),
+        Some("transfer") => "upload".into(),
+        Some("vmaf") => "vmaf".into(),
+        _ => job
+            .label
+            .split(" · ")
+            .next()
+            .unwrap_or("job")
+            .to_lowercase(),
     }
 }
 
