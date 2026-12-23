@@ -554,26 +554,17 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
     if job.finished {
         card = card.children(byte_progress);
     }
-    card = card.child(
-        row()
-            .w_full()
-            .gap(14.0)
-            .items_start()
-            .child(metric("Elapsed", clock_text(job.elapsed_seconds)))
-            .child(metric("Est. remaining", remaining))
-            .child(metric(speed_label, speed_value)),
-    );
+    let mut stats = row()
+        .w_full()
+        .gap(14.0)
+        .items_center()
+        .child(metric("Elapsed", clock_text(job.elapsed_seconds)))
+        .child(metric("Est. remaining", remaining))
+        .child(metric(speed_label, speed_value));
     if let Some(actions) = actions {
-        card = card.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .min_w(0.0)
-                .child(el().grow(1.0))
-                .child(actions),
-        );
+        stats = stats.child(actions);
     }
+    card = card.child(stats);
     if let Some(error) = &job.error {
         card = card.child(body(error));
     }
