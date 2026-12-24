@@ -80,7 +80,7 @@ func (s server) compareLibrary(ctx context.Context, kind string, p transferPlan,
 			continue
 		}
 		if name == "" {
-			addLibraryFolder(remote, tree, kind, folder, "", "", false, false)
+			addLibraryFolder(remote, tree, kind, folder, "", "", false, false, nil)
 		} else {
 			file.Name = name
 			key := path.Join(tree, kind, folder)

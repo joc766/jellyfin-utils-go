@@ -143,6 +143,36 @@ fn title_matches(title: &Title, folder: &str, imdb: Option<&str>) -> bool {
         || imdb.is_some_and(|id| title.imdb().as_deref() == Some(id))
 }
 
+fn job_uses_title(job: &Job, title: &Title, kind: Kind) -> bool {
+    if job.finished {
+        return false;
+    }
+    let Some(media) = &job.media else {
+        return false;
+    };
+    let names = [
+        title.folder.as_str(),
+        title.raw_folder.as_str(),
+        title.compressed_folder.as_str(),
+    ];
+    if media
+        .folder
+        .as_deref()
+        .is_some_and(|folder| names.contains(&folder))
+    {
+        return true;
+    }
+    ["raw", "compressed"].into_iter().any(|tree| {
+        names.iter().filter(|name| !name.is_empty()).any(|name| {
+            let prefix = format!("{tree}/{}/{name}/", kind.wire());
+            [media.input.as_deref(), media.output.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|path| path.starts_with(&prefix))
+        })
+    })
+}
+
 enum Update {
     Titles(u64, Kind, Side, Result<Vec<Title>>),
     Catalog(u64, Result<Catalog>),
@@ -476,6 +506,14 @@ impl State {
 
     pub fn shelf(&self, side: Side) -> &Shelf {
         &self.shelves[shelf_index(self.kind, side)]
+    }
+
+    pub fn active_title_job(&self, title: &Title, kind: Kind) -> Option<&Job> {
+        self.jobs
+            .value
+            .iter()
+            .flat_map(|page| &page.jobs)
+            .find(|job| job_uses_title(job, title, kind))
     }
 
     pub fn movie(&self, title: &Title) -> Option<&Movie> {
@@ -1002,6 +1040,19 @@ impl State {
                     let loaded = result.is_ok();
                     self.shelves[shelf_index(kind, side)].titles.finish(result);
                     if loaded && kind == self.kind {
+                        if side == Side::Local
+                            && self.actions.library_menu.as_ref().is_some_and(|menu| {
+                                !self
+                                    .shelf(Side::Local)
+                                    .titles
+                                    .value
+                                    .iter()
+                                    .flatten()
+                                    .any(|title| title.folder == menu.folder)
+                            })
+                        {
+                            self.actions.library_menu = None;
+                        }
                         self.load_posters(side);
                         if let Some(project) =
                             self.project.as_ref().filter(|project| project.side == side)
@@ -1242,6 +1293,9 @@ impl State {
                 tree: Tree::Compressed,
                 local_folder: "Example Movie (1976)".into(),
                 remote_folder: "Example Movie (1976)".into(),
+                local_present: true,
+                remote_present: true,
+                cleanup: None,
                 local_error: None,
                 remote_error: None,
                 fingerprint: Some("demo".into()),

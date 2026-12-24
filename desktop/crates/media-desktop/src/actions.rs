@@ -4,14 +4,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use media_client::{
-    ArtworkSelection, ArtworkUpload, Client, FileCopy, GalleryImage, Inventory, Job, OmdbMatch,
-    Result, Side, Submission, TitleFile, Tree, Url,
+    ArtworkSelection, ArtworkUpload, CleanupStatus, Client, FileCopy, GalleryImage, Inventory, Job,
+    Kind, OmdbMatch, Result, Side, Submission, Title, TitleFile, Tree, Url,
 };
 use rune::{
     Chord, ChordKey, ChordMod, Color, El, Key, KeyEvent, Mods, Pixels, ScrollSpec, SurfaceFit,
     TextEdit, Tx, col, el, row, text,
 };
-use rune_kit_core::{Badge, Dialog, Select, SelectAppearance, SelectState, Toast, ToastRegion};
+use rune_kit_core::{
+    Badge, Button, ButtonVariant, Callout, Checkbox, Dialog, Select, SelectAppearance, SelectState,
+    Toast, ToastRegion,
+};
 
 use super::{Load, State, Update};
 use crate::icons;
@@ -21,7 +24,11 @@ use crate::view::{body, button, glyph, icon_button_box, kit, muted, size, theme}
 
 #[derive(Default)]
 pub struct Actions {
-    busy: bool,
+    pub(crate) busy: bool,
+    pub(crate) copy_menu: Option<CopyMenuState>,
+    pub(crate) library_menu: Option<LibraryMenuState>,
+    pub(crate) delete: Option<Delete>,
+    pub(crate) cleanup: Option<Cleanup>,
     pub edit: Option<TagEdit>,
     transfer: Option<Transfer>,
     vmaf: Option<Vmaf>,
@@ -57,6 +64,8 @@ pub(super) enum ActionUpdate {
     ArtPreview(u64, String, Option<Pixels>),
     ArtThumbnail(u64, String, Option<Pixels>),
     ArtStatus(u64, u64, Result<ArtworkUpload>),
+    Deleted(Result<()>),
+    Cleaned(Result<()>),
     Reconciled(Vec<Job>),
     HistoryJob(u64, Result<Job>),
 }
@@ -81,6 +90,157 @@ pub struct Notice {
     pub error: bool,
     pub job: Option<u64>,
     expires: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyMenuOrigin {
+    Card,
+    Inspector,
+}
+
+impl CopyMenuOrigin {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Card => "card",
+            Self::Inspector => "inspector",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CopyMenuState {
+    pub file_id: String,
+    pub side: Side,
+    pub origin: CopyMenuOrigin,
+    pub point: Option<(f32, f32)>,
+}
+
+pub(crate) fn copy_actions_trigger_key(
+    file_id: &str,
+    side: Side,
+    origin: CopyMenuOrigin,
+) -> String {
+    let side = if side == Side::Local {
+        "local"
+    } else {
+        "remote"
+    };
+    format!(
+        "copy-actions-{}-{side}-{}",
+        origin.wire(),
+        file_id.replace('/', "-")
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteBackup {
+    Verified,
+    Unverified,
+    Missing,
+    Unavailable,
+}
+
+impl DeleteBackup {
+    pub(crate) fn verified(self) -> bool {
+        self == Self::Verified
+    }
+}
+
+pub(crate) struct Delete {
+    pub side: Side,
+    pub copy: FileCopy,
+    pub label: String,
+    pub backup: DeleteBackup,
+    pub acknowledged: bool,
+    pub error: Option<String>,
+    focus_return: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct LibraryMenuState {
+    pub folder: String,
+    pub point: Option<(f32, f32)>,
+}
+
+pub(crate) fn library_menu_trigger_key(folder: &str) -> String {
+    format!("library-actions-{}", folder.replace('/', "-"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CleanupTarget {
+    pub tree: Tree,
+    pub path: String,
+    pub ignored_files: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CleanupOrigin {
+    Project,
+    Library,
+}
+
+pub(crate) struct Cleanup {
+    pub kind: Kind,
+    pub folder: String,
+    pub label: String,
+    pub targets: Vec<CleanupTarget>,
+    pub origin: CleanupOrigin,
+    pub ignored_open: bool,
+    pub error: Option<String>,
+    focus_return: String,
+}
+
+pub(crate) fn project_cleanup_targets(s: &State) -> Vec<CleanupTarget> {
+    let Some(detail) = &s.detail.value else {
+        return Vec::new();
+    };
+    detail
+        .inventories
+        .iter()
+        .filter_map(|inventory| {
+            let cleanup = inventory.cleanup.as_ref()?;
+            (cleanup.status == CleanupStatus::Empty && !inventory.local_folder.is_empty()).then(
+                || CleanupTarget {
+                    tree: inventory.tree,
+                    path: format!(
+                        "{}/{}/{}",
+                        inventory.tree.wire(),
+                        s.kind.wire(),
+                        inventory.local_folder
+                    ),
+                    ignored_files: cleanup.ignored_files.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn title_cleanup_targets(title: &Title, kind: Kind) -> Vec<CleanupTarget> {
+    let raw = title
+        .raw_cleanup
+        .as_ref()
+        .filter(|cleanup| cleanup.status == CleanupStatus::Empty)
+        .filter(|_| !title.raw_folder.is_empty())
+        .map(|cleanup| CleanupTarget {
+            tree: Tree::Raw,
+            path: format!("raw/{}/{}", kind.wire(), title.raw_folder),
+            ignored_files: cleanup.ignored_files.clone(),
+        });
+    let compressed = title
+        .compressed_cleanup
+        .as_ref()
+        .filter(|cleanup| cleanup.status == CleanupStatus::Empty)
+        .filter(|_| !title.compressed_folder.is_empty())
+        .map(|cleanup| CleanupTarget {
+            tree: Tree::Compressed,
+            path: format!("compressed/{}/{}", kind.wire(), title.compressed_folder),
+            ignored_files: cleanup.ignored_files.clone(),
+        });
+    raw.into_iter().chain(compressed).collect()
+}
+
+pub(crate) fn title_has_cleanup(title: &Title, kind: Kind) -> bool {
+    !title_cleanup_targets(title, kind).is_empty()
 }
 
 pub struct TagEdit {
@@ -135,6 +295,44 @@ fn reset_artwork_after_save(artwork: &mut Option<Artwork>, path: Option<String>)
         artwork.status_generation += 1;
         artwork.replace = false;
         artwork.replace_prompt = false;
+    }
+}
+
+fn delete_backup(state: &State, file: &TitleFile, side: Side) -> DeleteBackup {
+    let other_side = match side {
+        Side::Local => Side::Remote,
+        Side::Remote => Side::Local,
+    };
+    let Some(inventory) = state
+        .detail
+        .value
+        .as_ref()
+        .and_then(|detail| detail.inventories.iter().find(|inv| inv.tree == file.tree))
+    else {
+        return DeleteBackup::Unavailable;
+    };
+    let unavailable = match other_side {
+        Side::Local => inventory.local_error.is_some(),
+        Side::Remote => inventory.remote_error.is_some(),
+    };
+    if unavailable {
+        return DeleteBackup::Unavailable;
+    }
+    let other = match other_side {
+        Side::Local => file.local.as_ref(),
+        Side::Remote => file.remote.as_ref(),
+    };
+    if other.is_none() {
+        return DeleteBackup::Missing;
+    }
+    if file
+        .check
+        .as_ref()
+        .is_some_and(|check| check.verified && !check.checking)
+    {
+        DeleteBackup::Verified
+    } else {
+        DeleteBackup::Unverified
     }
 }
 
@@ -338,12 +536,390 @@ impl State {
     pub fn close_action_dialogs(&mut self) {
         if !self.actions.busy {
             self.actions.generation += 1;
+            self.actions.copy_menu = None;
+            self.actions.library_menu = None;
+            self.actions.delete = None;
+            self.actions.cleanup = None;
             self.actions.edit = None;
             self.actions.transfer = None;
             self.actions.vmaf = None;
             self.actions.artwork = None;
             self.actions.artwork_picker = SelectState::default();
         }
+    }
+
+    pub fn open_library_menu(&mut self, folder: String, point: Option<(f32, f32)>) {
+        if self.actions.busy || self.actions.delete.is_some() || self.actions.cleanup.is_some() {
+            return;
+        }
+        self.actions.copy_menu = None;
+        self.actions.library_menu = Some(LibraryMenuState { folder, point });
+    }
+
+    pub fn close_library_menu(&mut self, folder: &str) {
+        if self
+            .actions
+            .library_menu
+            .as_ref()
+            .is_some_and(|menu| menu.folder == folder)
+        {
+            self.actions.library_menu = None;
+        }
+    }
+
+    pub fn open_copy_menu(
+        &mut self,
+        file_id: &str,
+        side: Side,
+        origin: CopyMenuOrigin,
+        point: Option<(f32, f32)>,
+    ) {
+        if self.actions.busy || self.actions.delete.is_some() || self.actions.cleanup.is_some() {
+            return;
+        }
+        self.actions.library_menu = None;
+        self.actions.copy_menu = Some(CopyMenuState {
+            file_id: file_id.to_owned(),
+            side,
+            origin,
+            point,
+        });
+    }
+
+    pub fn close_copy_menu(&mut self, file_id: &str, side: Side, origin: CopyMenuOrigin) {
+        if self.actions.copy_menu.as_ref().is_some_and(|menu| {
+            menu.file_id == file_id && menu.side == side && menu.origin == origin
+        }) {
+            self.actions.copy_menu = None;
+        }
+    }
+
+    pub fn inspect_copy(&mut self, file_id: &str, side: Side) {
+        self.actions.copy_menu = None;
+        let (label, copy) = {
+            let Some(file) = self
+                .detail
+                .value
+                .as_ref()
+                .and_then(|detail| detail.files.iter().find(|file| file.id == file_id))
+            else {
+                return;
+            };
+            let Some(copy) = (match side {
+                Side::Local => file.local.as_ref(),
+                Side::Remote => file.remote.as_ref(),
+            })
+            .cloned() else {
+                return;
+            };
+            (crate::project::file_label(self, file), copy)
+        };
+        self.inspect(label, side, copy);
+    }
+
+    pub fn begin_delete(&mut self, file_id: &str, side: Side) {
+        let origin = self
+            .actions
+            .copy_menu
+            .as_ref()
+            .filter(|menu| menu.file_id == file_id && menu.side == side)
+            .map_or(CopyMenuOrigin::Card, |menu| menu.origin);
+        let focus_return = copy_actions_trigger_key(file_id, side, origin);
+        self.actions.copy_menu = None;
+        if self.actions.busy || self.actions.delete.is_some() || self.actions.cleanup.is_some() {
+            return;
+        }
+        if self.offline {
+            self.notify(
+                "Connect to the media server before deleting files.".into(),
+                true,
+                None,
+            );
+            return;
+        }
+        let Some((copy, backup, label)) = ({
+            let Some(file) = self
+                .detail
+                .value
+                .as_ref()
+                .and_then(|detail| detail.files.iter().find(|file| file.id == file_id))
+            else {
+                return;
+            };
+            let busy = [Side::Local, Side::Remote]
+                .into_iter()
+                .any(|job_side| !crate::project::file_jobs(self, file, job_side).is_empty());
+            if busy {
+                self.notify(
+                    "Wait for this file’s active job to finish before deleting it.".into(),
+                    true,
+                    None,
+                );
+                return;
+            }
+            let Some(copy) = (match side {
+                Side::Local => file.local.as_ref(),
+                Side::Remote => file.remote.as_ref(),
+            })
+            .cloned() else {
+                return;
+            };
+            Some((
+                copy,
+                delete_backup(self, file, side),
+                crate::project::file_label(self, file),
+            ))
+        }) else {
+            return;
+        };
+        self.actions.delete = Some(Delete {
+            side,
+            copy,
+            label,
+            backup,
+            acknowledged: false,
+            error: None,
+            focus_return,
+        });
+    }
+
+    pub fn toggle_delete_ack(&mut self) {
+        if !self.actions.busy
+            && let Some(delete) = &mut self.actions.delete
+        {
+            delete.acknowledged = !delete.acknowledged;
+        }
+    }
+
+    pub fn cancel_delete(&mut self) {
+        if !self.actions.busy {
+            self.actions.delete = None;
+        }
+    }
+
+    pub fn confirm_delete(&mut self) {
+        let Some(delete) = self.actions.delete.as_ref() else {
+            return;
+        };
+        if self.offline
+            || self.actions.busy
+            || delete.error.is_some()
+            || (!delete.backup.verified() && !delete.acknowledged)
+        {
+            return;
+        }
+        let (side, copy) = (delete.side, delete.copy.clone());
+        self.actions.busy = self
+            .spawn_request(move |client| async move {
+                Update::Action(ActionUpdate::Deleted(client.delete_file(side, &copy).await))
+            })
+            .is_some();
+    }
+
+    pub fn refresh_after_delete_error(&mut self) {
+        if self.actions.busy {
+            return;
+        }
+        self.actions.delete = None;
+        self.refresh_library();
+    }
+
+    pub fn begin_cleanup_project(&mut self) {
+        if self.actions.busy || self.actions.cleanup.is_some() || self.actions.delete.is_some() {
+            return;
+        }
+        if self.offline {
+            self.notify(
+                "Connect to the media server before removing folders.".into(),
+                true,
+                None,
+            );
+            return;
+        }
+        let Some(project) = &self.project else {
+            return;
+        };
+        let title = project.title.clone();
+        let kind = self.kind;
+        let targets = project_cleanup_targets(self);
+        if targets.is_empty() {
+            return;
+        }
+        if self.active_title_job(&title, kind).is_some() {
+            self.notify(
+                "Wait for this title’s active job to finish before removing folders.".into(),
+                true,
+                None,
+            );
+            return;
+        }
+        let label = self
+            .movie(&title)
+            .map_or_else(|| title.name().to_owned(), |movie| movie.title.clone());
+        self.actions.copy_menu = None;
+        self.actions.cleanup = Some(Cleanup {
+            kind,
+            folder: title.folder,
+            label,
+            targets,
+            origin: CleanupOrigin::Project,
+            ignored_open: false,
+            error: None,
+            focus_return: "cleanup-folders".into(),
+        });
+    }
+
+    pub fn begin_cleanup_title(&mut self, title: &Title) {
+        if self.actions.busy || self.actions.cleanup.is_some() || self.actions.delete.is_some() {
+            return;
+        }
+        self.actions.library_menu = None;
+        if self.offline {
+            self.notify(
+                "Connect to the media server before removing folders.".into(),
+                true,
+                None,
+            );
+            return;
+        }
+        let kind = self.kind;
+        let targets = title_cleanup_targets(title, kind);
+        if targets.is_empty() {
+            return;
+        }
+        if self.active_title_job(title, kind).is_some() {
+            self.notify(
+                "Wait for this title’s active job to finish before removing folders.".into(),
+                true,
+                None,
+            );
+            return;
+        }
+        let label = self
+            .movie(title)
+            .map_or_else(|| title.name().to_owned(), |movie| movie.title.clone());
+        let focus_return = library_menu_trigger_key(&title.folder);
+        self.actions.cleanup = Some(Cleanup {
+            kind,
+            folder: title.folder.clone(),
+            label,
+            targets,
+            origin: CleanupOrigin::Library,
+            ignored_open: false,
+            error: None,
+            focus_return,
+        });
+    }
+
+    pub fn toggle_cleanup_details(&mut self) {
+        if !self.actions.busy
+            && let Some(cleanup) = &mut self.actions.cleanup
+        {
+            cleanup.ignored_open = !cleanup.ignored_open;
+        }
+    }
+
+    pub fn cancel_cleanup(&mut self) {
+        if !self.actions.busy {
+            self.actions.cleanup = None;
+        }
+    }
+
+    pub fn confirm_cleanup(&mut self) {
+        let Some(cleanup) = self.actions.cleanup.as_ref() else {
+            return;
+        };
+        if self.offline
+            || self.actions.busy
+            || cleanup.error.is_some()
+            || cleanup.targets.is_empty()
+        {
+            return;
+        }
+        let current = match cleanup.origin {
+            CleanupOrigin::Project => {
+                let Some(project) = &self.project else {
+                    return;
+                };
+                if self
+                    .active_title_job(&project.title, cleanup.kind)
+                    .is_some()
+                {
+                    Vec::new()
+                } else {
+                    project_cleanup_targets(self)
+                }
+            }
+            CleanupOrigin::Library => self
+                .shelf(Side::Local)
+                .titles
+                .value
+                .iter()
+                .flatten()
+                .find(|title| title.folder == cleanup.folder)
+                .filter(|title| self.active_title_job(title, cleanup.kind).is_none())
+                .map_or_else(Vec::new, |title| title_cleanup_targets(title, cleanup.kind)),
+        };
+        if current.is_empty() || current != cleanup.targets {
+            if let Some(cleanup) = &mut self.actions.cleanup {
+                cleanup.error =
+                    Some("The local folders or queue changed. Refresh before trying again.".into());
+            }
+            return;
+        }
+        let (kind, folder, trees) = (
+            cleanup.kind,
+            cleanup.folder.clone(),
+            cleanup
+                .targets
+                .iter()
+                .map(|target| target.tree)
+                .collect::<Vec<_>>(),
+        );
+        self.actions.busy = self
+            .spawn_request(move |client| async move {
+                Update::Action(ActionUpdate::Cleaned(
+                    client.remove_empty_folders(kind, &folder, &trees).await,
+                ))
+            })
+            .is_some();
+    }
+
+    pub fn refresh_after_cleanup_error(&mut self) {
+        if self.actions.busy {
+            return;
+        }
+        self.actions.cleanup = None;
+        self.refresh_library();
+    }
+
+    fn cleanup_keeps_project(&self, cleanup: &Cleanup) -> bool {
+        if cleanup.origin != CleanupOrigin::Project || self.project.is_none() {
+            return true;
+        }
+        let Some(detail) = &self.detail.value else {
+            return true;
+        };
+        if detail.inventories.is_empty() {
+            return true;
+        }
+        let targeted = |tree| cleanup.targets.iter().any(|target| target.tree == tree);
+        detail.inventories.iter().any(|inventory| {
+            let local_remains = !targeted(inventory.tree)
+                && (inventory.local_present
+                    || inventory.cleanup.as_ref().is_some_and(|c| {
+                        matches!(
+                            c.status,
+                            CleanupStatus::Occupied
+                                | CleanupStatus::Busy
+                                | CleanupStatus::Unavailable
+                        )
+                    }));
+            local_remains || inventory.remote_present || inventory.remote_error.is_some()
+        }) || detail
+            .files
+            .iter()
+            .any(|file| file.remote.is_some() || (file.local.is_some() && !targeted(file.tree)))
     }
 
     pub fn begin_tag(&mut self, file: FileCopy) {
@@ -371,6 +947,7 @@ impl State {
     }
 
     pub fn begin_transfer(&mut self, id: &str) {
+        self.actions.copy_menu = None;
         let Some(detail) = &self.detail.value else {
             return;
         };
@@ -1073,6 +1650,62 @@ impl State {
                     artwork.status.finish(result);
                 }
             }
+            ActionUpdate::Deleted(result) => {
+                self.actions.busy = false;
+                match result {
+                    Ok(()) => {
+                        let Some(delete) = self.actions.delete.take() else {
+                            return;
+                        };
+                        let key = format!("{}:{}", delete.side, delete.copy.path);
+                        self.close_inspection(&key);
+                        self.apply_deleted_copy(delete.side, &delete.copy.path);
+                        self.refresh_library();
+                        let location = if delete.side == Side::Local {
+                            "local file"
+                        } else {
+                            "from Jellyfin"
+                        };
+                        self.notify(
+                            format!("Deleted {location} · {}", delete.label),
+                            false,
+                            None,
+                        );
+                    }
+                    Err(error) => {
+                        if let Some(delete) = &mut self.actions.delete {
+                            delete.error = Some(error);
+                        }
+                    }
+                }
+            }
+            ActionUpdate::Cleaned(result) => {
+                self.actions.busy = false;
+                match result {
+                    Ok(()) => {
+                        let Some(cleanup) = self.actions.cleanup.take() else {
+                            return;
+                        };
+                        let count = cleanup.targets.len();
+                        let keep_project = self.cleanup_keeps_project(&cleanup);
+                        if cleanup.origin == CleanupOrigin::Project && !keep_project {
+                            self.close_project();
+                        }
+                        self.refresh_library();
+                        let message = if count == 1 {
+                            "Removed empty local folder".to_owned()
+                        } else {
+                            format!("Removed {count} empty local folders")
+                        };
+                        self.notify(format!("{message} · {}", cleanup.label), false, None);
+                    }
+                    Err(error) => {
+                        if let Some(cleanup) = &mut self.actions.cleanup {
+                            cleanup.error = Some(error);
+                        }
+                    }
+                }
+            }
             ActionUpdate::Reconciled(jobs) => {
                 self.actions.checking_jobs = false;
                 for job in jobs.iter().filter(|job| job.finished) {
@@ -1087,6 +1720,24 @@ impl State {
             }
             _ => {}
         }
+    }
+
+    fn apply_deleted_copy(&mut self, side: Side, path: &str) {
+        let Some(detail) = &mut self.detail.value else {
+            return;
+        };
+        for file in &mut detail.files {
+            let copy = match side {
+                Side::Local => &mut file.local,
+                Side::Remote => &mut file.remote,
+            };
+            if copy.as_ref().is_some_and(|copy| copy.path == path) {
+                *copy = None;
+            }
+        }
+        detail
+            .files
+            .retain(|file| file.local.is_some() || file.remote.is_some());
     }
 
     pub(super) fn refresh_inspection_copies(&mut self) {
@@ -1175,6 +1826,12 @@ pub fn render_dialogs(s: &State, layer: &mut Vec<El>) {
         if artwork.replace_prompt {
             replace_artwork_dialog(artwork, layer);
         }
+    }
+    if let Some(cleanup) = &s.actions.cleanup {
+        cleanup_dialog(s, cleanup, layer);
+    }
+    if let Some(delete) = &s.actions.delete {
+        delete_dialog(s, delete, layer);
     }
 }
 
@@ -1998,6 +2655,347 @@ fn replace_artwork_dialog(artwork: &Artwork, layer: &mut Vec<El>) {
         .build(kit(), layer);
 }
 
+fn cleanup_dialog(s: &State, cleanup: &Cleanup, layer: &mut Vec<El>) {
+    let busy = s.actions.busy;
+    let title = if cleanup.targets.len() == 1 {
+        "Remove empty local folder?"
+    } else {
+        "Remove empty local folders?"
+    };
+    let ignored_count: usize = cleanup
+        .targets
+        .iter()
+        .map(|target| target.ignored_files.len())
+        .sum();
+    let mut targets = col()
+        .key("cleanup-targets")
+        .w_full()
+        .gap(10.0)
+        .padding(12.0)
+        .radius(8.0)
+        .fill(theme().control_track)
+        .border(1.0, kit().c.border_muted);
+    for target in &cleanup.targets {
+        let folder = match target.tree {
+            Tree::Raw => "Raw folder",
+            Tree::Compressed => "Compressed folder",
+        };
+        targets = targets.child(
+            row()
+                .key(format!("cleanup-target-{}", target.tree.wire()))
+                .w_full()
+                .min_w(0.0)
+                .gap(9.0)
+                .items_center()
+                .child(glyph(&icons::FOLDER, 18.0, theme().text_secondary))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(body(folder))
+                        .child(
+                            text(&target.path)
+                                .font(rune::tok::type_::LABEL)
+                                .color(theme().text_secondary)
+                                .wrap(),
+                        ),
+                ),
+        );
+    }
+    let mut body = col()
+        .key("cleanup-body")
+        .gap(14.0)
+        .child(
+            text("These folders contain no media or other files. Only ignored system files will be discarded.")
+                .font(rune::tok::type_::BODY)
+                .color(theme().text_secondary)
+                .wrap(),
+        )
+        .child(targets);
+    if ignored_count > 0 {
+        body = body.child(
+            text(if ignored_count == 1 {
+                "1 ignored file will also be removed.".to_owned()
+            } else {
+                format!("{ignored_count} ignored files will also be removed.")
+            })
+            .key("cleanup-ignored-summary")
+            .font(rune::tok::type_::BODY)
+            .color(theme().text_secondary)
+            .wrap(),
+        );
+        let toggle_label = match (cleanup.ignored_open, ignored_count) {
+            (false, 1) => "Show 1 ignored file".to_owned(),
+            (true, 1) => "Hide 1 ignored file".to_owned(),
+            (false, count) => format!("Show {count} ignored files"),
+            (true, count) => format!("Hide {count} ignored files"),
+        };
+        body = body.child(
+            Button::new(toggle_label)
+                .variant(ButtonVariant::Ghost)
+                .icon(if cleanup.ignored_open {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                })
+                .on_press(State::toggle_cleanup_details)
+                .disabled(busy)
+                .build(kit())
+                .key("cleanup-ignored-toggle")
+                .w_fit(),
+        );
+        if cleanup.ignored_open {
+            let mut list = col()
+                .key("cleanup-ignored-list")
+                .gap(4.0)
+                .padding(10.0)
+                .radius(6.0)
+                .fill(theme().control_track);
+            for target in &cleanup.targets {
+                let folder = match target.tree {
+                    Tree::Raw => "Raw",
+                    Tree::Compressed => "Compressed",
+                };
+                for file in &target.ignored_files {
+                    list = list.child(
+                        text(format!("{folder} · {file}"))
+                            .font(rune::tok::type_::LABEL)
+                            .color(theme().text_secondary)
+                            .wrap(),
+                    );
+                }
+            }
+            body = body.child(list);
+        }
+    }
+    body = body.child(
+        text("These folders will be removed permanently. This cannot be undone.")
+            .key("cleanup-permanent-note")
+            .font(rune::tok::type_::BODY)
+            .color(theme().text_secondary)
+            .wrap(),
+    );
+    if let Some(error) = &cleanup.error {
+        body = body.child(
+            Callout::danger()
+                .title("Could not remove empty folders")
+                .description(error.clone())
+                .role("alert")
+                .build(kit())
+                .key("cleanup-error"),
+        );
+    }
+    let mut footer = row().gap(8.0).items_center().child(
+        Button::new("Cancel")
+            .variant(ButtonVariant::Neutral)
+            .on_press(State::cancel_cleanup)
+            .build(kit())
+            .key("cleanup-cancel")
+            .disabled(busy),
+    );
+    if cleanup.error.is_some() {
+        footer = footer.child(
+            Button::new("Refresh files")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::REFRESH)
+                .on_press(State::refresh_after_cleanup_error)
+                .build(kit())
+                .key("cleanup-refresh")
+                .disabled(busy),
+        );
+    } else {
+        let confirm_label = if busy {
+            "Removing…"
+        } else if cleanup.targets.len() == 1 {
+            "Remove folder"
+        } else {
+            "Remove folders"
+        };
+        footer = footer.child(
+            Button::new(confirm_label)
+                .variant(if busy {
+                    ButtonVariant::Loading
+                } else {
+                    ButtonVariant::Danger
+                })
+                .icon(&icons::TRASH)
+                .disabled(busy)
+                .on_press(State::confirm_cleanup)
+                .build(kit())
+                .key("cleanup-confirm"),
+        );
+    }
+    Dialog::alert("cleanup-folders-dialog", title)
+        .open(true)
+        .width(540.0)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .close_button(false)
+        .close_disabled(busy)
+        .focus_return(cleanup.focus_return.clone())
+        .on_close(State::cancel_cleanup)
+        .child(body)
+        .footer(footer)
+        .build(kit(), layer);
+}
+
+fn delete_dialog(s: &State, delete: &Delete, layer: &mut Vec<El>) {
+    let busy = s.actions.busy;
+    let local = delete.side == Side::Local;
+    let title = if local {
+        "Delete local file?"
+    } else {
+        "Delete file from Jellyfin?"
+    };
+    let location = if local { "Local drive" } else { "Jellyfin" };
+    let other = if local { "Jellyfin" } else { "local drive" };
+    let backup_callout: Option<(Callout, String, String)> = match delete.backup {
+        DeleteBackup::Verified => None,
+        DeleteBackup::Unverified => Some((
+            Callout::warning(),
+            "Other copy is not verified".into(),
+            format!("A copy exists on {other}, but it has not been verified as identical."),
+        )),
+        DeleteBackup::Missing => Some((
+            Callout::warning(),
+            "No other copy found".into(),
+            format!("No copy was found on {other}. This may be the only copy."),
+        )),
+        DeleteBackup::Unavailable => Some((
+            Callout::warning(),
+            "Other location unavailable".into(),
+            format!("{other} could not be checked, so another copy could not be verified."),
+        )),
+    };
+    let mut body = col().key("delete-body").gap(14.0).child(
+        row()
+            .key("delete-file-summary")
+            .gap(10.0)
+            .items_center()
+            .child(glyph(
+                if local { &icons::LOCAL } else { &icons::REMOTE },
+                18.0,
+                theme().text_secondary,
+            ))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        text(&delete.label)
+                            .font(rune::tok::type_::TITLE)
+                            .color(theme().text)
+                            .wrap(),
+                    )
+                    .child(muted(format!("{location} · {}", size(delete.copy.bytes))))
+                    .child(
+                        text(&delete.copy.path)
+                            .key("delete-path")
+                            .font(rune::tok::type_::LABEL)
+                            .color(theme().text_secondary)
+                            .wrap(),
+                    ),
+            ),
+    );
+    if let Some((callout, title, description)) = backup_callout {
+        body = body.child(
+            callout
+                .title(title)
+                .description(description)
+                .build(kit())
+                .key("delete-backup"),
+        );
+    }
+    body = body.child(
+        text(if local {
+            "This permanently deletes the local file. It cannot be undone."
+        } else {
+            "This permanently deletes the file from Jellyfin. It cannot be undone."
+        })
+        .key("delete-permanent-note")
+        .font(rune::tok::type_::BODY)
+        .color(theme().text_secondary)
+        .wrap(),
+    );
+    if !delete.backup.verified() {
+        body = body.child(
+            Checkbox::new(delete.acknowledged)
+                .label("I understand this file cannot be restored")
+                .on_toggle(State::toggle_delete_ack)
+                .disabled(busy)
+                .wrap()
+                .build(kit())
+                .key("delete-ack"),
+        );
+    }
+    if let Some(error) = &delete.error {
+        body = body.child(
+            Callout::danger()
+                .title("Could not delete this file")
+                .description(error.clone())
+                .role("alert")
+                .build(kit())
+                .key("delete-error"),
+        );
+    }
+    let mut footer = row().key("delete-actions").gap(8.0).items_center().child(
+        Button::new("Cancel")
+            .variant(ButtonVariant::Neutral)
+            .on_press(State::cancel_delete)
+            .build(kit())
+            .key("delete-cancel")
+            .disabled(busy),
+    );
+    if delete.error.is_some() {
+        footer = footer.child(
+            Button::new("Refresh files")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::REFRESH)
+                .on_press(State::refresh_after_delete_error)
+                .build(kit())
+                .key("delete-refresh")
+                .disabled(busy),
+        );
+    } else {
+        let confirm_label = if busy {
+            "Deleting…"
+        } else if local {
+            "Delete local file"
+        } else {
+            "Delete from Jellyfin"
+        };
+        footer = footer.child(
+            Button::new(confirm_label)
+                .variant(if busy {
+                    ButtonVariant::Loading
+                } else {
+                    ButtonVariant::Danger
+                })
+                .icon(&icons::TRASH)
+                .disabled(busy || (!delete.backup.verified() && !delete.acknowledged))
+                .on_press(State::confirm_delete)
+                .build(kit())
+                .key("delete-confirm"),
+        );
+    }
+    Dialog::alert("delete-file-dialog", title)
+        .open(true)
+        .width(540.0)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .close_button(false)
+        .close_disabled(busy)
+        .focus_return(delete.focus_return.clone())
+        .on_close(State::cancel_delete)
+        .child(body)
+        .footer(footer)
+        .build(kit(), layer);
+}
+
 pub fn notifications(s: &State, bottom_inset: f32) -> Option<El> {
     if s.actions.notices.is_empty() {
         return None;
@@ -2032,6 +3030,7 @@ pub fn notifications(s: &State, bottom_inset: f32) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use media_client::FolderCleanup;
     use rune::{Env, Runtime};
 
     #[test]
@@ -2544,6 +3543,860 @@ mod tests {
             app.key_warnings().unwrap().is_empty(),
             "{:?}",
             app.key_warnings()
+        );
+    }
+
+    fn click_key(app: &mut Runtime<State>, key: &str) {
+        let (x, y) = app
+            .find(key)
+            .unwrap_or_else(|| panic!("{key} is not visible"));
+        app.pointer_down(x, y);
+        app.pointer_up(x, y);
+        app.frame(1.0 / 60.0);
+    }
+
+    fn delete_app() -> Runtime<State> {
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        state.jobs.value.as_mut().unwrap().jobs.clear();
+        state.detail.value.as_mut().unwrap().files[0].check = Some(media_client::CopyCheck {
+            verified: true,
+            checking: false,
+        });
+        let copy = state.detail.value.as_ref().unwrap().files[0]
+            .local
+            .clone()
+            .unwrap();
+        state.inspect("Main feature".into(), Side::Local, copy);
+        let mut app = Runtime::new(
+            state,
+            crate::view::app,
+            (1100.0, 760.0),
+            Env::new(true, 1.0),
+        );
+        app.frame(0.0);
+        app.settle_all();
+        app.frame(0.0);
+        app
+    }
+
+    #[test]
+    fn copy_actions_menu_opens_shared_delete_confirmation_from_card_and_inspector() {
+        let mut app = delete_app();
+        let inspector_trigger =
+            copy_actions_trigger_key("compressed/example", Side::Local, CopyMenuOrigin::Inspector);
+        let elements = app.elements();
+        let info = elements
+            .iter()
+            .find(|node| node.key.as_deref() == Some("file-info"))
+            .unwrap()
+            .rect;
+        let title_row = elements
+            .iter()
+            .find(|node| node.key.as_deref() == Some("inspection-title-row"))
+            .unwrap()
+            .rect;
+        let trigger = elements
+            .iter()
+            .find(|node| node.key.as_deref() == Some(inspector_trigger.as_str()))
+            .unwrap()
+            .rect;
+        assert!(trigger[0] + trigger[2] >= info[0] + info[2] - 24.0);
+        assert!(trigger[0] > title_row[0] + title_row[2] / 2.0);
+        assert!(trigger[1] >= title_row[1] - 1.0);
+        assert!(trigger[1] + trigger[3] <= title_row[1] + title_row[3] + 1.0);
+        for (key, origin) in [
+            ("info-local", CopyMenuOrigin::Card),
+            ("file-info", CopyMenuOrigin::Inspector),
+        ] {
+            let (x, y) = app.find(key).unwrap();
+            app.secondary_down(x, y);
+            app.secondary_up(x, y);
+            app.frame(1.0 / 60.0);
+            let menu = app.state.actions.copy_menu.as_ref().unwrap();
+            assert_eq!(menu.origin, origin);
+            assert!(menu.point.is_some());
+            app.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            app.frame(1.0 / 60.0);
+            assert!(app.state.actions.copy_menu.is_none());
+        }
+        for origin in [CopyMenuOrigin::Card, CopyMenuOrigin::Inspector] {
+            let trigger = copy_actions_trigger_key("compressed/example", Side::Local, origin);
+            click_key(&mut app, &trigger);
+            app.settle_all();
+            app.frame(0.0);
+            assert!(
+                app.find(&format!("{trigger}-info")).is_some(),
+                "missing file information item for {origin:?}"
+            );
+            assert!(app.find(&format!("{trigger}-delete")).is_some());
+            click_key(&mut app, &format!("{trigger}-delete"));
+            app.settle_all();
+            app.frame(0.0);
+            let delete = app.state.actions.delete.as_ref().unwrap();
+            assert_eq!(delete.backup, DeleteBackup::Verified);
+            assert!(delete.focus_return.starts_with(&trigger));
+            assert!(app.find("delete-file-dialog-dialog").is_some());
+            assert!(app.find("delete-ack").is_none());
+            assert!(app.find("delete-backup").is_none());
+            assert!(app.elements().iter().all(|node| {
+                !node
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("will be kept"))
+            }));
+            let elements = app.elements();
+            let dialog = elements
+                .iter()
+                .find(|node| node.key.as_deref() == Some("delete-file-dialog-dialog"))
+                .unwrap()
+                .rect;
+            let summary = elements
+                .iter()
+                .find(|node| node.key.as_deref() == Some("delete-file-summary"))
+                .unwrap()
+                .rect;
+            assert!(dialog[2] >= 539.0, "{dialog:?}");
+            assert!(summary[0] >= dialog[0] + 15.0, "{summary:?} {dialog:?}");
+            assert!(
+                summary[0] + summary[2] <= dialog[0] + dialog[2] - 15.0,
+                "{summary:?} {dialog:?}"
+            );
+            assert!(
+                !app.elements()
+                    .into_iter()
+                    .find(|node| node.key.as_deref() == Some("delete-confirm"))
+                    .unwrap()
+                    .disabled
+            );
+            click_key(&mut app, "delete-cancel");
+            assert!(app.state.actions.delete.is_none());
+        }
+    }
+
+    #[test]
+    fn delete_confirmation_requires_acknowledgement_without_a_verified_copy() {
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        state.jobs.value.as_mut().unwrap().jobs.clear();
+        state.detail.value.as_mut().unwrap().files[0].check = None;
+        let mut app = Runtime::new(
+            state,
+            crate::view::app,
+            (1100.0, 760.0),
+            Env::new(true, 1.0),
+        );
+        app.frame(0.0);
+        let trigger =
+            copy_actions_trigger_key("compressed/example", Side::Local, CopyMenuOrigin::Card);
+        click_key(&mut app, &trigger);
+        app.settle_all();
+        app.frame(0.0);
+        click_key(&mut app, &format!("{trigger}-delete"));
+        app.settle_all();
+        app.frame(0.0);
+        assert_eq!(
+            app.state.actions.delete.as_ref().unwrap().backup,
+            DeleteBackup::Unverified
+        );
+        assert!(app.find("delete-backup").is_some());
+        assert!(
+            app.elements()
+                .into_iter()
+                .find(|node| node.key.as_deref() == Some("delete-confirm"))
+                .unwrap()
+                .disabled
+        );
+        app.state.confirm_delete();
+        assert!(app.state.actions.delete.is_some());
+        assert!(!app.state.actions.busy);
+        click_key(&mut app, "delete-ack");
+        assert!(app.state.actions.delete.as_ref().unwrap().acknowledged);
+        assert!(
+            !app.elements()
+                .into_iter()
+                .find(|node| node.key.as_deref() == Some("delete-confirm"))
+                .unwrap()
+                .disabled
+        );
+        click_key(&mut app, "delete-cancel");
+        assert!(app.state.actions.delete.is_none());
+    }
+
+    #[test]
+    fn deletion_warnings_distinguish_missing_unverified_and_unavailable_copies() {
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        state.jobs.value.as_mut().unwrap().jobs.clear();
+        state.begin_delete("compressed/example", Side::Local);
+        assert_eq!(
+            state.actions.delete.as_ref().unwrap().backup,
+            DeleteBackup::Unverified
+        );
+        state.actions.delete = None;
+        state.detail.value.as_mut().unwrap().files[0].remote = None;
+        state.begin_delete("compressed/example", Side::Local);
+        assert_eq!(
+            state.actions.delete.as_ref().unwrap().backup,
+            DeleteBackup::Missing
+        );
+        state.actions.delete = None;
+        state.detail.value.as_mut().unwrap().inventories[0].remote_error =
+            Some("Jellyfin is offline".into());
+        state.begin_delete("compressed/example", Side::Local);
+        assert_eq!(
+            state.actions.delete.as_ref().unwrap().backup,
+            DeleteBackup::Unavailable
+        );
+    }
+
+    #[test]
+    fn confirmed_deletion_removes_the_copy_and_its_inspector_tab() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        state.jobs.value.as_mut().unwrap().jobs.clear();
+        state.detail.value.as_mut().unwrap().files[0].check = Some(media_client::CopyCheck {
+            verified: true,
+            checking: false,
+        });
+        let copy = state.detail.value.as_ref().unwrap().files[0]
+            .local
+            .clone()
+            .unwrap();
+        state.inspect("Main feature".into(), Side::Local, copy.clone());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let addr = listener.local_addr().unwrap();
+        state.client = Some(Client::new(&format!("http://{addr}")).unwrap());
+        state.runtime = Some(runtime);
+        state.waker = Some(std::sync::Arc::new(|| {}));
+        state.begin_delete("compressed/example", Side::Local);
+        state.confirm_delete();
+        assert!(state.actions.busy);
+
+        state.runtime.as_ref().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                assert_eq!(request_line.trim_end(), "DELETE /api/v1/library/file HTTP/1.1");
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                let body = String::from_utf8(body).unwrap();
+                assert!(body.contains(r#""side":"local""#), "{body}");
+                assert!(body.contains(&copy.path), "{body}");
+                assert!(body.contains(r#""revision":"demo""#), "{body}");
+                assert!(body.contains(r#""permanent":true"#), "{body}");
+                reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        drop(listener);
+        let mut tx = Tx::default();
+        for _ in 0..100 {
+            state.poll(0.0, &mut tx);
+            if !state.actions.busy {
+                break;
+            }
+            state.runtime.as_ref().unwrap().block_on(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+        }
+        assert!(!state.actions.busy);
+        assert!(state.actions.delete.is_none());
+        assert!(state.inspections.is_empty());
+        let file = &state.detail.value.as_ref().unwrap().files[0];
+        assert!(file.local.is_none());
+        assert!(file.remote.is_some());
+        assert!(
+            state
+                .actions
+                .notices
+                .last()
+                .is_some_and(|notice| notice.message.starts_with("Deleted local file"))
+        );
+    }
+
+    #[test]
+    fn active_work_blocks_deletion_from_the_menu_and_state() {
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        state.jobs.value.as_mut().unwrap().jobs.clear();
+        let mut job = Job {
+            id: 500,
+            label: "VMAF · Example Movie".into(),
+            status: "running".into(),
+            finished: false,
+            percent: 20.0,
+            error: None,
+            elapsed_seconds: 5.0,
+            remaining_seconds: None,
+            speed: None,
+            bytes: 0,
+            transfer_bytes_per_second: None,
+            transfer_total_bytes: 0,
+            can_pause: false,
+            cleaning_up: false,
+            transfer_phase: None,
+            media: None,
+            encode_pass: None,
+            queued_at: None,
+            ended_at: None,
+        };
+        job.media = Some(media_client::JobMedia {
+            folder: Some("Example Movie (1976)".into()),
+            input: None,
+            output: Some("compressed/movie/Example Movie (1976)/Example Movie - CRF 18.mp4".into()),
+            kind: Some("vmaf".into()),
+            browse_path: None,
+        });
+        state.jobs.value.as_mut().unwrap().jobs.push(job);
+        state.begin_delete("compressed/example", Side::Local);
+        assert!(state.actions.delete.is_none());
+        assert!(
+            state
+                .actions
+                .notices
+                .last()
+                .is_some_and(|notice| notice.error && notice.message.contains("active job"))
+        );
+        let mut app = Runtime::new(
+            state,
+            crate::view::app,
+            (1100.0, 760.0),
+            Env::new(true, 1.0),
+        );
+        app.frame(0.0);
+        let trigger =
+            copy_actions_trigger_key("compressed/example", Side::Local, CopyMenuOrigin::Card);
+        click_key(&mut app, &trigger);
+        app.settle_all();
+        app.frame(0.0);
+        assert!(
+            app.elements()
+                .into_iter()
+                .find(|node| node.key.as_deref() == Some(&format!("{trigger}-delete")))
+                .unwrap()
+                .disabled
+        );
+    }
+
+    #[test]
+    fn failed_deletion_keeps_the_dialog_open_and_offers_refresh() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        state.jobs.value.as_mut().unwrap().jobs.clear();
+        state.detail.value.as_mut().unwrap().files[0].check = Some(media_client::CopyCheck {
+            verified: true,
+            checking: false,
+        });
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let addr = listener.local_addr().unwrap();
+        state.client = Some(Client::new(&format!("http://{addr}")).unwrap());
+        state.runtime = Some(runtime);
+        state.waker = Some(std::sync::Arc::new(|| {}));
+        state.begin_delete("compressed/example", Side::Local);
+        state.confirm_delete();
+
+        state.runtime.as_ref().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    assert!(!line.is_empty());
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                let message = "Local file changed; refresh the title before deleting it.";
+                let response = format!(
+                    "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
+                    message.len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        let mut tx = Tx::default();
+        for _ in 0..100 {
+            state.poll(0.0, &mut tx);
+            if !state.actions.busy {
+                break;
+            }
+            state.runtime.as_ref().unwrap().block_on(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+        }
+        assert!(!state.actions.busy);
+        let delete = state.actions.delete.as_ref().unwrap();
+        assert!(
+            delete
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("Local file changed"))
+        );
+        let mut app = Runtime::new(
+            state,
+            crate::view::app,
+            (1100.0, 760.0),
+            Env::new(true, 1.0),
+        );
+        app.frame(0.0);
+        assert!(app.find("delete-error").is_some());
+        assert!(app.find("delete-refresh").is_some());
+        assert!(app.find("delete-confirm").is_none());
+        click_key(&mut app, "delete-refresh");
+        assert!(app.state.actions.delete.is_none());
+    }
+
+    fn cleanup_state(remote_present: bool, job_active: bool) -> State {
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        let active = state.jobs.value.as_ref().unwrap().jobs[0].clone();
+        state.jobs.value.as_mut().unwrap().jobs.clear();
+        if job_active {
+            state.jobs.value.as_mut().unwrap().jobs.push(active);
+        }
+        let detail = state.detail.value.as_mut().unwrap();
+        detail.files.clear();
+        detail.inventories = vec![
+            Inventory {
+                tree: Tree::Raw,
+                local_folder: "Example Movie (1976)".into(),
+                remote_folder: "Example Movie (1976)".into(),
+                local_present: true,
+                remote_present: false,
+                cleanup: Some(FolderCleanup {
+                    status: CleanupStatus::Empty,
+                    ignored_files: vec![".DS_Store".into()],
+                }),
+                local_error: None,
+                remote_error: None,
+                fingerprint: Some("raw-review".into()),
+            },
+            Inventory {
+                tree: Tree::Compressed,
+                local_folder: "Example Movie (1976)".into(),
+                remote_folder: "Example Movie (1976)".into(),
+                local_present: true,
+                remote_present,
+                cleanup: Some(FolderCleanup {
+                    status: CleanupStatus::Empty,
+                    ignored_files: vec!["nested/.DS_Store".into()],
+                }),
+                local_error: None,
+                remote_error: None,
+                fingerprint: Some("compressed-review".into()),
+            },
+        ];
+        state
+    }
+
+    fn cleanup_app(state: State, size: (f32, f32)) -> Runtime<State> {
+        let mut app = Runtime::new(state, crate::view::app, size, Env::new(true, 1.0));
+        app.frame(0.0);
+        app.settle_all();
+        app.frame(0.0);
+        app
+    }
+
+    #[test]
+    fn empty_folder_banner_opens_cleanup_confirmation_with_ignored_files() {
+        let mut app = cleanup_app(cleanup_state(false, false), (1100.0, 760.0));
+        assert!(app.find("empty-folders-callout").is_some());
+        assert!(app.find("cleanup-folders").is_some());
+        click_key(&mut app, "cleanup-folders");
+        app.settle_all();
+        app.frame(0.0);
+        assert!(app.find("cleanup-folders-dialog-dialog").is_some());
+        assert!(app.find("cleanup-target-raw").is_some());
+        assert!(app.find("cleanup-target-compressed").is_some());
+        assert!(app.find("cleanup-confirm").is_some());
+        assert!(app.find("cleanup-ack").is_none());
+        assert!(app.find("cleanup-ignored-list").is_none());
+        assert!(
+            app.elements().iter().any(|node| {
+                node.key.as_deref() == Some("cleanup-ignored-summary")
+                    && node
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| text.contains("2 ignored files"))
+            }),
+            "ignored file count is missing"
+        );
+        click_key(&mut app, "cleanup-ignored-toggle");
+        app.settle_all();
+        app.frame(0.0);
+        assert!(app.find("cleanup-ignored-list").is_some());
+        let texts: Vec<_> = app
+            .elements()
+            .into_iter()
+            .filter_map(|node| node.text.clone())
+            .collect();
+        assert!(texts.iter().any(|text| text.contains("Raw · .DS_Store")));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Compressed · nested/.DS_Store"))
+        );
+        assert!(
+            app.state
+                .actions
+                .cleanup
+                .as_ref()
+                .is_some_and(|cleanup| cleanup.ignored_open)
+        );
+        click_key(&mut app, "cleanup-cancel");
+        assert!(app.state.actions.cleanup.is_none());
+    }
+
+    #[test]
+    fn active_work_hides_cleanup_and_stale_confirmation_requires_refresh() {
+        let state = cleanup_state(false, true);
+        let mut app = cleanup_app(state, (1100.0, 760.0));
+        assert!(app.find("empty-folders-callout").is_none());
+        assert!(app.find("cleanup-folders").is_none());
+        app.state.begin_cleanup_project();
+        assert!(app.state.actions.cleanup.is_none());
+        assert!(
+            app.state
+                .actions
+                .notices
+                .last()
+                .is_some_and(|notice| notice.error && notice.message.contains("active job"))
+        );
+
+        let mut state = cleanup_state(false, false);
+        state.begin_cleanup_project();
+        assert!(state.actions.cleanup.is_some());
+        state.detail.value.as_mut().unwrap().inventories[0]
+            .cleanup
+            .as_mut()
+            .unwrap()
+            .status = CleanupStatus::Occupied;
+        state.confirm_cleanup();
+        let cleanup = state.actions.cleanup.as_ref().unwrap();
+        assert!(!state.actions.busy);
+        assert!(
+            cleanup
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("changed"))
+        );
+    }
+
+    #[test]
+    fn cleanup_navigation_keeps_projects_with_remote_or_unknown_content() {
+        let mut state = cleanup_state(false, false);
+        state.begin_cleanup_project();
+        let cleanup = state.actions.cleanup.as_ref().unwrap();
+        assert!(!state.cleanup_keeps_project(cleanup));
+
+        state.detail.value.as_mut().unwrap().inventories[1].remote_present = true;
+        assert!(state.cleanup_keeps_project(cleanup));
+        let inventory = &mut state.detail.value.as_mut().unwrap().inventories[1];
+        inventory.remote_present = false;
+        inventory.remote_error = Some("Jellyfin is unavailable".into());
+        assert!(state.cleanup_keeps_project(cleanup));
+    }
+
+    #[test]
+    fn confirmed_cleanup_posts_trees_and_returns_to_library_when_nothing_remains() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let mut state = cleanup_state(false, false);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let addr = listener.local_addr().unwrap();
+        state.client = Some(Client::new(&format!("http://{addr}")).unwrap());
+        state.runtime = Some(runtime);
+        state.waker = Some(std::sync::Arc::new(|| {}));
+        state.begin_cleanup_project();
+        state.confirm_cleanup();
+        assert!(state.actions.busy);
+
+        state.runtime.as_ref().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                assert_eq!(
+                    request_line.trim_end(),
+                    "POST /api/v1/library/remove-empty HTTP/1.1"
+                );
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                let body = String::from_utf8(body).unwrap();
+                assert!(body.contains(r#""kind":"movie""#), "{body}");
+                assert!(body.contains(r#""folder":"Example Movie (1976)""#), "{body}");
+                assert!(body.contains(r#""trees":["raw","compressed"]"#), "{body}");
+                reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        drop(listener);
+        let mut tx = Tx::default();
+        for _ in 0..100 {
+            state.poll(0.0, &mut tx);
+            if !state.actions.busy {
+                break;
+            }
+            state.runtime.as_ref().unwrap().block_on(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+        }
+        assert!(!state.actions.busy);
+        assert!(state.actions.cleanup.is_none());
+        assert!(state.project.is_none());
+        assert!(
+            state
+                .actions
+                .notices
+                .last()
+                .is_some_and(|notice| notice.message.starts_with("Removed 2 empty local folders"))
+        );
+    }
+
+    #[test]
+    fn failed_cleanup_keeps_the_dialog_open_and_offers_refresh() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let mut state = cleanup_state(true, false);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let addr = listener.local_addr().unwrap();
+        state.client = Some(Client::new(&format!("http://{addr}")).unwrap());
+        state.runtime = Some(runtime);
+        state.waker = Some(std::sync::Arc::new(|| {}));
+        state.begin_cleanup_project();
+        state.confirm_cleanup();
+        state.runtime.as_ref().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    assert!(!line.is_empty());
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                let message = "The local folders changed; refresh before trying again.";
+                let response = format!(
+                    "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
+                    message.len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        let mut tx = Tx::default();
+        for _ in 0..100 {
+            state.poll(0.0, &mut tx);
+            if !state.actions.busy {
+                break;
+            }
+            state.runtime.as_ref().unwrap().block_on(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+        }
+        assert!(!state.actions.busy);
+        assert!(
+            state
+                .actions
+                .cleanup
+                .as_ref()
+                .and_then(|cleanup| cleanup.error.as_deref())
+                .is_some_and(|error| error.contains("local folders changed"))
+        );
+        let mut app = cleanup_app(state, (1100.0, 760.0));
+        assert!(app.find("cleanup-error").is_some());
+        assert!(app.find("cleanup-refresh").is_some());
+        assert!(app.find("cleanup-confirm").is_none());
+        click_key(&mut app, "cleanup-refresh");
+        assert!(app.state.actions.cleanup.is_none());
+    }
+
+    #[test]
+    fn library_empty_title_exposes_cleanup_from_overflow_and_right_click_menu() {
+        let mut state = State::new();
+        state.fixture(false);
+        state.offline = false;
+        let active_job = state.jobs.value.as_ref().unwrap().jobs[0].clone();
+        state.jobs.value.as_mut().unwrap().jobs.clear();
+        {
+            let title = &mut state.shelves[0].titles.value.as_mut().unwrap()[0];
+            title.raw_folder = title.folder.clone();
+            title.compressed_folder = title.folder.clone();
+            title.raw_cleanup = Some(FolderCleanup {
+                status: CleanupStatus::Empty,
+                ignored_files: vec![".DS_Store".into()],
+            });
+            title.compressed_cleanup = Some(FolderCleanup {
+                status: CleanupStatus::Empty,
+                ignored_files: Vec::new(),
+            });
+        }
+        let mut app = cleanup_app(state, (1100.0, 760.0));
+        let card_key = "title-Local drive-Example Movie (1976)";
+        let trigger_key = library_menu_trigger_key("Example Movie (1976)");
+        let badge_key = "title-empty-Local drive-Example Movie (1976)";
+        assert!(app.find(badge_key).is_some());
+        let card = app
+            .elements()
+            .iter()
+            .find(|node| node.key.as_deref() == Some(card_key))
+            .unwrap()
+            .rect;
+        let trigger = app
+            .elements()
+            .iter()
+            .find(|node| node.key.as_deref() == Some(trigger_key.as_str()))
+            .unwrap()
+            .rect;
+        assert!(trigger[0] > card[0] + card[2] / 2.0, "{trigger:?} {card:?}");
+
+        click_key(&mut app, &trigger_key);
+        app.settle_all();
+        app.frame(0.0);
+        let cleanup_item = format!("{trigger_key}-cleanup");
+        assert!(app.find(&cleanup_item).is_some());
+        assert!(
+            !app.elements()
+                .into_iter()
+                .find(|node| node.key.as_deref() == Some(cleanup_item.as_str()))
+                .unwrap()
+                .disabled
+        );
+        click_key(&mut app, &cleanup_item);
+        app.settle_all();
+        app.frame(0.0);
+        let cleanup = app.state.actions.cleanup.as_ref().unwrap();
+        assert_eq!(cleanup.origin, CleanupOrigin::Library);
+        assert_eq!(cleanup.targets.len(), 2);
+        assert!(app.find("cleanup-folders-dialog-dialog").is_some());
+        click_key(&mut app, "cleanup-cancel");
+
+        let (x, y) = app.find(card_key).unwrap();
+        app.secondary_down(x, y);
+        app.secondary_up(x, y);
+        app.frame(1.0 / 60.0);
+        app.settle_all();
+        app.frame(0.0);
+        assert!(
+            app.state
+                .actions
+                .library_menu
+                .as_ref()
+                .is_some_and(|menu| menu.point.is_some())
+        );
+        assert!(app.find(&cleanup_item).is_some());
+        app.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        app.frame(1.0 / 60.0);
+        assert!(app.state.actions.library_menu.is_none());
+
+        app.state.jobs.value.as_mut().unwrap().jobs.push(active_job);
+        app.invalidate();
+        app.frame(0.0);
+        app.settle_all();
+        click_key(&mut app, &trigger_key);
+        app.settle_all();
+        app.frame(0.0);
+        assert!(
+            app.elements()
+                .into_iter()
+                .find(|node| node.key.as_deref() == Some(cleanup_item.as_str()))
+                .unwrap()
+                .disabled
         );
     }
 }

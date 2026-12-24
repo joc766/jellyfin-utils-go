@@ -19,7 +19,15 @@ fn main() {
         poll: Some(State::poll),
         scenes: &[
             ("library", |state| state.fixture(false)),
+            ("library-cleanup", fixture_library_cleanup),
             ("project", State::fixture_project),
+            ("project-cleanup", fixture_cleanup),
+            ("project-cleanup-dialog", |state| {
+                fixture_cleanup(state);
+                state.offline = false;
+                state.begin_cleanup_project();
+                state.toggle_cleanup_details();
+            }),
             ("file-info", |state| {
                 state.fixture_project();
                 let first = state
@@ -82,6 +90,59 @@ fn main() {
         }
     })
     .run();
+}
+
+fn fixture_library_cleanup(state: &mut State) {
+    state.fixture(false);
+    state.jobs.value.as_mut().unwrap().jobs.clear();
+    let title = &mut state.shelves[0].titles.value.as_mut().unwrap()[0];
+    title.raw_folder = title.folder.clone();
+    title.compressed_folder = title.folder.clone();
+    title.raw_cleanup = Some(media_client::FolderCleanup {
+        status: media_client::CleanupStatus::Empty,
+        ignored_files: vec![".DS_Store".into()],
+    });
+    title.compressed_cleanup = Some(media_client::FolderCleanup {
+        status: media_client::CleanupStatus::Empty,
+        ignored_files: Vec::new(),
+    });
+}
+
+fn fixture_cleanup(state: &mut State) {
+    state.fixture_project();
+    state.jobs.value.as_mut().unwrap().jobs.clear();
+    let detail = state.detail.value.as_mut().unwrap();
+    detail.files.clear();
+    detail.inventories = vec![
+        media_client::Inventory {
+            tree: media_client::Tree::Raw,
+            local_folder: "Example Movie (1976)".into(),
+            remote_folder: "Example Movie (1976)".into(),
+            local_present: true,
+            remote_present: false,
+            cleanup: Some(media_client::FolderCleanup {
+                status: media_client::CleanupStatus::Empty,
+                ignored_files: vec![".DS_Store".into()],
+            }),
+            local_error: None,
+            remote_error: None,
+            fingerprint: Some("raw-review".into()),
+        },
+        media_client::Inventory {
+            tree: media_client::Tree::Compressed,
+            local_folder: "Example Movie (1976)".into(),
+            remote_folder: "Example Movie (1976)".into(),
+            local_present: true,
+            remote_present: true,
+            cleanup: Some(media_client::FolderCleanup {
+                status: media_client::CleanupStatus::Empty,
+                ignored_files: Vec::new(),
+            }),
+            local_error: None,
+            remote_error: None,
+            fingerprint: Some("compressed-review".into()),
+        },
+    ];
 }
 
 fn fixture_details() -> media_client::FileInfo {

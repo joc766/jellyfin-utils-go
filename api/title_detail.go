@@ -12,15 +12,16 @@ import (
 )
 
 type titleInventory struct {
-	Tree           string `json:"tree"`
-	LocalFolder    string `json:"localFolder"`
-	RemoteFolder   string `json:"remoteFolder"`
-	LocalPresent   bool   `json:"localPresent"`
-	RemotePresent  bool   `json:"remotePresent"`
-	Fingerprint    string `json:"fingerprint,omitempty"`
-	CheckingCopies bool   `json:"checkingCopies,omitempty"`
-	LocalError     string `json:"localError,omitempty"`
-	RemoteError    string `json:"remoteError,omitempty"`
+	Tree           string         `json:"tree"`
+	LocalFolder    string         `json:"localFolder"`
+	RemoteFolder   string         `json:"remoteFolder"`
+	LocalPresent   bool           `json:"localPresent"`
+	RemotePresent  bool           `json:"remotePresent"`
+	Cleanup        *folderCleanup `json:"cleanup,omitempty"`
+	Fingerprint    string         `json:"fingerprint,omitempty"`
+	CheckingCopies bool           `json:"checkingCopies,omitempty"`
+	LocalError     string         `json:"localError,omitempty"`
+	RemoteError    string         `json:"remoteError,omitempty"`
 }
 
 type titleSource struct {
@@ -79,6 +80,20 @@ func (s server) titleDetail(w http.ResponseWriter, r *http.Request) {
 		chooseTitleInventory("raw", folder, local.RawFolder, remote.RawFolder),
 		chooseTitleInventory("compressed", folder, local.CompressedFolder, remote.CompressedFolder),
 	}}
+	ignored := s.ignoredFiles()
+	busy := s.titleHasActiveJob(kind, []string{folder, local.RawFolder, local.CompressedFolder})
+	for i := range details.Inventories {
+		inventory := &details.Inventories[i]
+		localFolder := local.RawFolder
+		if inventory.Tree == "compressed" {
+			localFolder = local.CompressedFolder
+		}
+		cleanup := s.localFolderCleanup(kind, inventory.Tree, localFolder, ignored)
+		if cleanup.Status == cleanupEmpty && busy {
+			cleanup.Status = cleanupBusy
+		}
+		inventory.Cleanup = &cleanup
+	}
 
 	// One slow side must not erase the other. Preview both trees independently.
 	var previews [2]transferPreview

@@ -376,14 +376,15 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
         (_, _, Some(_)) => format!("Connected · {}", s.server),
         _ => format!("Connecting · {}", s.server),
     };
+    let mut layer = Vec::new();
     let content = if s.queue_open {
         queue(s)
     } else if let Some(preview) = &s.preview {
         crate::project::player(preview)
     } else if let Some(project) = &s.project {
-        crate::project::workspace(s, project)
+        crate::project::workspace(s, project, &mut layer)
     } else {
-        crate::library::page(s)
+        crate::library::page(s, &mut layer)
     };
     let running = s.jobs.value.iter().flat_map(|page| &page.jobs).find(|job| {
         !job.finished && !matches!(job.status.as_str(), "queued" | "paused") && !job.cleaning_up
@@ -407,7 +408,6 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(job) = current_job {
         main = main.child(current_job_bar(s, job, waiting));
     }
-    let mut layer = Vec::new();
     let toast_inset = if current_job.is_some() { 118.0 } else { 48.0 };
     layer.extend(actions::notifications(s, toast_inset));
     actions::render_dialogs(s, &mut layer);

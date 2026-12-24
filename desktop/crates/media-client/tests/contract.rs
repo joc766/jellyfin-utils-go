@@ -60,6 +60,9 @@ async fn desktop_submits_revision_pinned_actions_to_v1() {
         tree: Tree::Compressed,
         local_folder: folder.into(),
         remote_folder: folder.into(),
+        local_present: true,
+        remote_present: true,
+        cleanup: None,
         local_error: None,
         remote_error: None,
         fingerprint: Some("reviewed".into()),
@@ -179,6 +182,136 @@ async fn desktop_submits_revision_pinned_actions_to_v1() {
             .job_ids,
         [74]
     );
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn desktop_permanently_deletes_a_revision_pinned_library_file() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let copy = FileCopy {
+        path: "compressed/movie/Film (2020)/Film - Jellyfin.mkv".into(),
+        revision: "remote:42:9".into(),
+        ..FileCopy::default()
+    };
+    let expected_copy = copy.clone();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), "DELETE /api/v1/library/file HTTP/1.1");
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            let header = line.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            if let Some(value) = header.strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut payload = vec![0; length.unwrap()];
+        reader.read_exact(&mut payload).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&payload).unwrap(),
+            json!({
+                "side": "remote", "path": expected_copy.path,
+                "revision": "remote:42:9", "permanent": true
+            })
+        );
+        write!(
+            socket,
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    });
+    client.delete_file(Side::Remote, &copy).await.unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn cleanup_metadata_deserializes_for_titles_and_inventories() {
+    let title: media_client::Title = serde_json::from_str(
+        r#"{
+            "Folder":"Film (2020)",
+            "Raw":true,
+            "Compressed":false,
+            "RawFolder":"Film (2020)",
+            "RawCleanup":{"status":"empty","ignoredFiles":[".DS_Store","nested/.DS_Store"]}
+        }"#,
+    )
+    .unwrap();
+    let cleanup = title.raw_cleanup.unwrap();
+    assert_eq!(cleanup.status, media_client::CleanupStatus::Empty);
+    assert_eq!(cleanup.ignored_files, [".DS_Store", "nested/.DS_Store"]);
+
+    let detail: media_client::Detail = serde_json::from_str(
+        r#"{
+            "inventories":[{
+                "tree":"compressed","localFolder":"Film (2020)","remoteFolder":"Film (2020)",
+                "localPresent":true,"remotePresent":false,
+                "cleanup":{"status":"busy"}
+            }],
+            "files":[]
+        }"#,
+    )
+    .unwrap();
+    let inventory = &detail.inventories[0];
+    assert!(inventory.local_present);
+    assert!(!inventory.remote_present);
+    assert_eq!(
+        inventory.cleanup.as_ref().unwrap().status,
+        media_client::CleanupStatus::Busy
+    );
+}
+
+#[tokio::test]
+async fn desktop_removes_only_the_requested_empty_local_folders() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(
+            line.trim_end(),
+            "POST /api/v1/library/remove-empty HTTP/1.1"
+        );
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            let header = line.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            if let Some(value) = header.strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut payload = vec![0; length.unwrap()];
+        reader.read_exact(&mut payload).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&payload).unwrap(),
+            json!({
+                "kind": "tv", "folder": "Example Show (2020)",
+                "trees": ["raw"]
+            })
+        );
+        write!(
+            socket,
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    });
+    client
+        .remove_empty_folders(Kind::Tv, "Example Show (2020)", &[Tree::Raw])
+        .await
+        .unwrap();
     server.join().unwrap();
 }
 

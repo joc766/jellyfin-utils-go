@@ -231,6 +231,8 @@ paths:
                     Raw: {type: boolean}
                     Compressed: {type: boolean}
                     Empty: {type: boolean}
+                    RawCleanup: {$ref: '#/components/schemas/FolderCleanup'}
+                    CompressedCleanup: {$ref: '#/components/schemas/FolderCleanup'}
                     Artwork: {type: string}
                     Thumb: {type: string}
         default: {$ref: '#/components/responses/Error'}
@@ -598,10 +600,17 @@ paths:
   /library/remove-empty:
     post:
       operationId: removeEmptyTitle
-      summary: Remove empty local title folders and the stale catalog record
+      summary: Remove skipped local title folders and stale catalog records
+      description: >-
+        Without trees, removes every local title folder that contains only
+        configured ignored files and deletes the stale movie catalog record.
+        With trees, removes only the named raw and/or compressed folders after
+        rechecking that they are empty, leaves every other folder untouched, and
+        keeps the catalog record when meaningful local content remains or
+        cannot be checked.
       requestBody:
         required: true
-        description: Kind (movie or tv) and Folder
+        description: Kind (movie or tv), Folder, and optional Trees (raw and/or compressed) to remove
         content: *objectBody
       responses: *noContent
   /omdb/search:
@@ -822,6 +831,21 @@ components:
       properties:
         jobs: {type: array, items: {$ref: '#/components/schemas/Job'}}
         nextBeforeId: {type: integer}
+    FolderCleanup:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [empty, occupied, missing, busy, unavailable]
+          description: >-
+            Empty holds only empty directories and configured ignored files.
+            Busy means empty but used by active queue work. Unavailable could not
+            be inspected safely.
+        ignoredFiles:
+          type: array
+          items: {type: string}
+          description: Relative paths of ignored files that folder cleanup would discard
     TitleDetail:
       type: object
       required: [kind, folder, inventories, files]
@@ -839,6 +863,7 @@ components:
               remoteFolder: {type: string}
               localPresent: {type: boolean}
               remotePresent: {type: boolean}
+              cleanup: {$ref: '#/components/schemas/FolderCleanup'}
               fingerprint: {type: string}
               checkingCopies: {type: boolean}
               localError: {type: string}

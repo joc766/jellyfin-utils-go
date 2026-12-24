@@ -4,21 +4,24 @@ use rune::{
     Align, Color, Cursor, Curve, Easing, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el,
     row, text,
 };
-use rune_kit_core::Badge;
+use rune_kit_core::{
+    Badge, Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Menu,
+    MenuItem,
+};
 
 use crate::icons;
 use crate::library::{image, tree_name};
 use crate::player::Preview;
 use crate::state::{Inspection, InspectorSection, Project, State, actions};
 use crate::view::{
-    body, button, glyph, heading, icon_button, icon_text_button, interactive, job_ring,
+    body, button, glyph, heading, icon_button, icon_text_button, interactive, job_ring, kit,
     load_status, muted, size, theme,
 };
 
 const INSPECTOR_WIDTH: f32 = 370.0;
 const INSPECTOR_GAP: f32 = 14.0;
 
-pub fn workspace(s: &State, project: &Project) -> El {
+pub fn workspace(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
     let active = s.active_inspection();
     let mut inspector = row()
         .key("inspector-slot")
@@ -48,7 +51,7 @@ pub fn workspace(s: &State, project: &Project) -> El {
         } else {
             std::slice::from_ref(info)
         };
-        let panel = file_info(s, info, tabs);
+        let panel = file_info(s, info, tabs, layer);
         // The last tab stays visible during close but stops receiving input.
         let panel = if active.is_some() {
             panel
@@ -64,11 +67,11 @@ pub fn workspace(s: &State, project: &Project) -> El {
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
-        .child(page(s, project))
+        .child(page(s, project, layer))
         .child(inspector)
 }
 
-fn page(s: &State, project: &Project) -> El {
+fn page(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
     let movie = s.movie(&project.title);
     let title = movie.map_or_else(|| project.title.name(), |movie| &movie.title);
     let metadata = movie.map(|movie| {
@@ -152,6 +155,16 @@ fn page(s: &State, project: &Project) -> El {
         .fill(theme().control_track)
         .child(overview)
         .child(artwork);
+    let mut scroll = col()
+        .key("project-scroll")
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .scroll(ScrollSpec::default())
+        .child(hero);
+    if let Some(banner) = cleanup_banner(s, project) {
+        scroll = scroll.child(banner);
+    }
     col()
         .key("project-main")
         .grow(1.0)
@@ -178,16 +191,44 @@ fn page(s: &State, project: &Project) -> El {
                     State::refresh_detail,
                 )),
         )
-        .child(
-            col()
-                .key("project-scroll")
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(12.0)
-                .scroll(ScrollSpec::default())
-                .child(hero)
-                .child(files(s, project)),
-        )
+        .child(scroll.child(files(s, project, layer)))
+}
+
+fn cleanup_banner(s: &State, project: &Project) -> Option<El> {
+    let targets = actions::project_cleanup_targets(s);
+    if targets.is_empty() || s.active_title_job(&project.title, s.kind).is_some() {
+        return None;
+    }
+    let raw = targets.iter().any(|target| target.tree == Tree::Raw);
+    let compressed = targets.iter().any(|target| target.tree == Tree::Compressed);
+    let title = if targets.len() == 1 {
+        "Empty local folder"
+    } else {
+        "Empty local folders"
+    };
+    let description = match (raw, compressed) {
+        (true, true) => "Raw and Compressed folders are empty.".to_owned(),
+        (true, false) => "The Raw folder is empty.".to_owned(),
+        (false, true) => "The Compressed folder is empty.".to_owned(),
+        _ => return None,
+    };
+    Some(
+        Callout::neutral()
+            .icon(&icons::FOLDER)
+            .title(title)
+            .description(description)
+            .trailing(
+                Button::new("Clean up")
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::FOLDER)
+                    .disabled(s.actions.busy || s.offline)
+                    .on_press(State::begin_cleanup_project)
+                    .build(kit())
+                    .key("cleanup-folders"),
+            )
+            .build(kit())
+            .key("empty-folders-callout"),
+    )
 }
 
 fn file_paths(s: &State, file: &TitleFile) -> Option<(String, String, String)> {
@@ -221,7 +262,7 @@ fn file_paths(s: &State, file: &TitleFile) -> Option<(String, String, String)> {
     Some((local_root, local_path, remote_path))
 }
 
-fn file_jobs<'a>(s: &'a State, file: &TitleFile, side: Side) -> Vec<&'a Job> {
+pub(crate) fn file_jobs<'a>(s: &'a State, file: &TitleFile, side: Side) -> Vec<&'a Job> {
     let Some((local_root, local_path, remote_path)) = file_paths(s, file) else {
         return Vec::new();
     };
@@ -275,17 +316,22 @@ fn job_location(
     }
 }
 
-fn files(s: &State, project: &Project) -> El {
+fn files(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
     col()
         .key("files")
         .w_full()
         .gap(10.0)
         .children(load_status(&s.detail, "file comparison").map(|status| status.key("file-status")))
-        .child(file_section(s, Tree::Raw, project.raw_open))
-        .child(file_section(s, Tree::Compressed, project.compressed_open))
+        .child(file_section(s, Tree::Raw, project.raw_open, layer))
+        .child(file_section(
+            s,
+            Tree::Compressed,
+            project.compressed_open,
+            layer,
+        ))
 }
 
-fn file_section(s: &State, tree: Tree, open: bool) -> El {
+fn file_section(s: &State, tree: Tree, open: bool, layer: &mut Vec<El>) -> El {
     let section_key = format!("files-{}", tree.wire());
     let content_key = format!("{section_key}-content");
     let pane = col()
@@ -366,13 +412,15 @@ fn file_section(s: &State, tree: Tree, open: bool) -> El {
     {
         content = content.child(muted("No files.").key("empty"));
     }
-    pane.child(
-        content.children(
-            files
-                .into_iter()
-                .map(|file| file_row(s, file, local_error.is_some(), remote_error.is_some())),
-        ),
-    )
+    pane.child(content.children(files.into_iter().map(|file| {
+        file_row(
+            s,
+            file,
+            local_error.is_some(),
+            remote_error.is_some(),
+            layer,
+        )
+    })))
 }
 
 fn file_tag(file: &TitleFile) -> Option<&Tag> {
@@ -382,7 +430,7 @@ fn file_tag(file: &TitleFile) -> Option<&Tag> {
         .or_else(|| file.remote.as_ref().and_then(|copy| copy.tag.as_ref()))
 }
 
-fn file_label(s: &State, file: &TitleFile) -> String {
+pub(crate) fn file_label(s: &State, file: &TitleFile) -> String {
     let own = file_tag(file);
     let source = file
         .source
@@ -413,7 +461,13 @@ fn file_label(s: &State, file: &TitleFile) -> String {
         )
 }
 
-fn file_row(s: &State, file: &TitleFile, local_error: bool, remote_error: bool) -> El {
+fn file_row(
+    s: &State,
+    file: &TitleFile,
+    local_error: bool,
+    remote_error: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let label = file_label(s, file);
     let mut row_header = row().gap(6.0).items_center().child(body(&label).grow(1.0));
     if let Some(copy) = &file.check {
@@ -462,13 +516,20 @@ fn file_row(s: &State, file: &TitleFile, local_error: bool, remote_error: bool) 
         .child(
             row()
                 .gap(10.0)
-                .child(location(s, file, &label, Side::Local, local_error))
+                .child(location(s, file, &label, Side::Local, local_error, layer))
                 .child(col().w(32.0).shrink_by(0.0).center().children(arrow))
-                .child(location(s, file, &label, Side::Remote, remote_error)),
+                .child(location(s, file, &label, Side::Remote, remote_error, layer)),
         )
 }
 
-fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: bool) -> El {
+fn location(
+    s: &State,
+    file: &TitleFile,
+    label: &str,
+    side: Side,
+    unavailable: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let (copy, side_icon, fill, border, ink) = match side {
         Side::Local => (&file.local, &icons::LOCAL, 0x172b43, 0x2b4a69, 0x95bfff),
         Side::Remote => (&file.remote, &icons::REMOTE, 0x142f2b, 0x28514a, 0x8acabb),
@@ -523,7 +584,10 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
                 .on_press(|s: &mut State| s.open_queue()),
         ));
     }
-    header = header.child(el().key("copy-header-spacer").grow(1.0));
+    let actions_menu = copy_actions_menu(s, file, side, actions::CopyMenuOrigin::Card, layer);
+    header = header
+        .child(el().key("copy-header-spacer").grow(1.0))
+        .child(actions_menu);
     let mut facts = row()
         .key("copy-facts")
         .gap(6.0)
@@ -567,13 +631,109 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
                 .child(muted(task_word(job))),
         );
     }
+    let menu_file = file.id.clone();
     interactive(
         card.key(info_key)
             .role("button")
             .label(format!("Open file information · {side} · {label}"))
             .focusable(true)
-            .on_press(move |s: &mut State| s.inspect(title.clone(), side, copy_target.clone())),
+            .on_press(move |s: &mut State| s.inspect(title.clone(), side, copy_target.clone()))
+            .on_secondary_press(move |s: &mut State, point, _| {
+                s.open_copy_menu(
+                    &menu_file,
+                    side,
+                    actions::CopyMenuOrigin::Card,
+                    Some((point.x, point.y)),
+                );
+            }),
     )
+}
+
+fn copy_actions_menu(
+    s: &State,
+    file: &TitleFile,
+    side: Side,
+    origin: actions::CopyMenuOrigin,
+    layer: &mut Vec<El>,
+) -> El {
+    let trigger_key = actions::copy_actions_trigger_key(&file.id, side, origin);
+    let menu_key = format!("{trigger_key}-menu");
+    let menu_state = s
+        .actions
+        .copy_menu
+        .as_ref()
+        .filter(|menu| menu.file_id == file.id && menu.side == side && menu.origin == origin);
+    let open = menu_state.is_some();
+    let point = menu_state.and_then(|menu| menu.point);
+    let press_id = file.id.clone();
+    let trigger = IconButton::new(&icons::MORE_HORIZONTAL)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .label("File actions")
+        .expanded(open)
+        .on_press(move |s: &mut State| {
+            s.open_copy_menu(&press_id, side, origin, None);
+        })
+        .build(kit())
+        .key(trigger_key.clone());
+    let inventory = s
+        .detail
+        .value
+        .as_ref()
+        .and_then(|detail| detail.inventories.iter().find(|inv| inv.tree == file.tree));
+    let direction = inventory.and_then(|inventory| actions::transfer_side(s, file, inventory));
+    let busy = s.actions.busy;
+    let jobs = [Side::Local, Side::Remote]
+        .into_iter()
+        .any(|job_side| !file_jobs(s, file, job_side).is_empty());
+    let can_act = !busy && !s.offline && !jobs && s.detail.error.is_none();
+    let label = file_label(s, file);
+    let close_id = file.id.clone();
+    let mut menu = Menu::new(menu_key)
+        .label(format!("Actions for {label}"))
+        .trigger(trigger)
+        .min_width(220.0)
+        .open(open)
+        .on_close(move |s: &mut State| s.close_copy_menu(&close_id, side, origin));
+    if let Some((x, y)) = point {
+        menu = menu.at(x, y);
+    }
+    let info_id = file.id.clone();
+    menu = menu.item(
+        MenuItem::new("File information")
+            .key(format!("{trigger_key}-info"))
+            .icon(&icons::DOCUMENT)
+            .on_select(move |s: &mut State| s.inspect_copy(&info_id, side)),
+    );
+    if can_act && let Some(direction) = direction {
+        let transfer_id = file.id.clone();
+        let (label, icon) = if direction == Side::Local {
+            ("Upload to Jellyfin", &icons::ARROW_RIGHT)
+        } else {
+            ("Download to local", &icons::ARROW_LEFT)
+        };
+        menu = menu.item(
+            MenuItem::new(label)
+                .key(format!("{trigger_key}-transfer"))
+                .icon(icon)
+                .on_select(move |s: &mut State| s.begin_transfer(&transfer_id)),
+        );
+    }
+    let delete_id = file.id.clone();
+    menu.separator()
+        .item(
+            MenuItem::new(if side == Side::Local {
+                "Delete local file…"
+            } else {
+                "Delete from Jellyfin…"
+            })
+            .key(format!("{trigger_key}-delete"))
+            .icon(&icons::TRASH)
+            .danger(true)
+            .disabled(!can_act)
+            .on_select(move |s: &mut State| s.begin_delete(&delete_id, side)),
+        )
+        .build(kit(), layer)
 }
 
 fn task_word(job: &Job) -> &'static str {
@@ -599,13 +759,23 @@ fn task_word(job: &Job) -> &'static str {
     }
 }
 
-fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
+fn file_info(s: &State, info: &Inspection, tabs: &[Inspection], layer: &mut Vec<El>) -> El {
     let tree = if info.copy.path.starts_with("raw/") {
         Tree::Raw
     } else {
         Tree::Compressed
     };
     let filename = info.copy.path.rsplit('/').next().unwrap_or(&info.copy.path);
+    let title_file = s.detail.value.as_ref().and_then(|detail| {
+        detail.files.iter().find(|file| {
+            let copy = match info.side {
+                Side::Local => &file.local,
+                Side::Remote => &file.remote,
+            };
+            copy.as_ref()
+                .is_some_and(|copy| copy.path == info.copy.path)
+        })
+    });
     let details = info.details.value.as_ref();
     let probe = details.and_then(|details| details.probe.as_ref());
     let format = probe.and_then(|probe| probe.format.as_ref());
@@ -624,6 +794,36 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
     if let Some(video) = video {
         badges = badges.child(inspector_badge(codec(video)).key("video-codec"));
     }
+    let active = s
+        .active_inspection()
+        .is_some_and(|active| active.key == info.key);
+    let actions_menu = if active && let Some(file) = title_file {
+        Some(copy_actions_menu(
+            s,
+            file,
+            info.side,
+            actions::CopyMenuOrigin::Inspector,
+            layer,
+        ))
+    } else {
+        None
+    };
+    let mut title_row = row()
+        .key("inspection-title-row")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            text(&info.label)
+                .font(type_::TITLE)
+                .color(theme().text)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    if let Some(actions_menu) = actions_menu {
+        title_row = title_row.child(actions_menu);
+    }
     let mut content = col()
         .key(format!("file-info-scroll-{}", info.key))
         .transition(Transition::none())
@@ -636,12 +836,7 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
             col()
                 .gap(6.0)
                 .pb(14.0)
-                .child(
-                    text(&info.label)
-                        .font(type_::TITLE)
-                        .color(theme().text)
-                        .wrap(),
-                )
+                .child(title_row)
                 .child(
                     text(filename)
                         .font(type_::BODY)
@@ -651,16 +846,6 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
                 .child(badges),
         );
     let mut summary = col().child(numeric_property("Size", size(info.copy.bytes)));
-    let title_file = s.detail.value.as_ref().and_then(|detail| {
-        detail.files.iter().find(|file| {
-            let copy = match info.side {
-                Side::Local => &file.local,
-                Side::Remote => &file.remote,
-            };
-            copy.as_ref()
-                .is_some_and(|copy| copy.path == info.copy.path)
-        })
-    });
     let jobs = title_file
         .filter(|_| info.side == Side::Local)
         .map_or_else(Vec::new, |file| file_jobs(s, file, Side::Local));
@@ -899,7 +1084,7 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
             ));
         }
     }
-    col()
+    let panel = col()
         .key("file-info")
         .transition(Transition::none())
         .role("region")
@@ -935,7 +1120,21 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
                 .corners([0.0, 0.0, 10.0, 10.0])
                 .fill(theme().control_track)
                 .child(content),
-        )
+        );
+    if active && let Some(file) = title_file {
+        let file_id = file.id.clone();
+        let side = info.side;
+        panel.on_secondary_press(move |s: &mut State, point, _| {
+            s.open_copy_menu(
+                &file_id,
+                side,
+                actions::CopyMenuOrigin::Inspector,
+                Some((point.x, point.y)),
+            );
+        })
+    } else {
+        panel
+    }
 }
 
 fn inspector_rule() -> El {

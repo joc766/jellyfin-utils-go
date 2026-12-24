@@ -6,10 +6,12 @@ use rune::{
     Align, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, Transition, col, el, row,
     text_input,
 };
-use rune_kit_core::{SegmentedControl, Switch};
+use rune_kit_core::{
+    Badge, ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, SegmentedControl, Switch,
+};
 
 use crate::icons;
-use crate::state::State;
+use crate::state::{State, actions};
 use crate::view::{
     glyph, heading, icon_button, interactive, kit, load_status, muted, queued_badge, size, theme,
 };
@@ -22,7 +24,7 @@ enum ShelfRow {
     Cards(Side, Vec<Title>),
 }
 
-pub fn page(s: &State) -> El {
+pub fn page(s: &State, layer: &mut Vec<El>) -> El {
     let mut rows = Vec::new();
     for side in [Side::Local, Side::Remote] {
         if side == Side::Remote && s.local_only {
@@ -84,7 +86,7 @@ pub fn page(s: &State) -> El {
             State::reload_library,
         ));
 
-    col()
+    let page = col()
         .key("library-page")
         .grow(1.0)
         .min_h(0.0)
@@ -140,7 +142,9 @@ pub fn page(s: &State) -> El {
                             ShelfRow::Cards(..) => CARD_ROW,
                         }),
                 ),
-        )
+        );
+    library_actions_overlay(s, layer);
+    page
 }
 
 fn matching_titles(s: &State, side: Side) -> Vec<Title> {
@@ -230,12 +234,28 @@ fn card(s: &State, side: Side, title: &Title) -> El {
     let subtitle = movie
         .and_then(|m| m.year.as_ref())
         .map_or_else(|| version.to_owned(), |year| format!("{year} · {version}"));
+    let cleanup_available = side == Side::Local && actions::title_has_cleanup(title, s.kind);
+    let mut subtitle_row = row().gap(6.0).items_center().child(muted(subtitle));
+    if cleanup_available {
+        subtitle_row = subtitle_row.child(
+            Badge::new("Empty")
+                .icon(&icons::FOLDER)
+                .colors(
+                    kit().c.layer_03,
+                    kit().c.text_muted,
+                    Some(kit().c.border_base),
+                )
+                .build(kit())
+                .key(format!("title-empty-{side}-{}", title.folder))
+                .w_fit(),
+        );
+    }
     let mut labels = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(5.0)
         .child(heading(label))
-        .child(muted(subtitle));
+        .child(subtitle_row);
     if s.local_only
         && let Some(missing) = missing_text(s, title)
     {
@@ -310,14 +330,117 @@ fn card(s: &State, side: Side, title: &Title) -> El {
     } else {
         card
     };
-    interactive(
+    let card = interactive(
         card.role("button")
             .label(format!("{label} · {side} · {version}"))
             .focusable(true)
             .on_press(move |s: &mut State| s.open_project(open.clone(), side))
             .child(image(poster, (55.0, 82.0), "Poster"))
-            .child(labels),
-    )
+            .child(labels)
+            .children(cleanup_available.then(|| library_menu_trigger(s, title))),
+    );
+    if cleanup_available {
+        let folder = title.folder.clone();
+        card.on_secondary_press(move |s: &mut State, point, _| {
+            s.open_library_menu(folder.clone(), Some((point.x, point.y)));
+        })
+    } else {
+        card
+    }
+}
+
+fn library_menu_trigger(s: &State, title: &Title) -> El {
+    let folder = title.folder.clone();
+    let trigger_key = actions::library_menu_trigger_key(&folder);
+    let menu_key = format!("{trigger_key}-menu");
+    let open = s
+        .actions
+        .library_menu
+        .as_ref()
+        .is_some_and(|menu| menu.folder == folder);
+    let press_folder = folder.clone();
+    let close_folder = folder.clone();
+    let trigger = IconButton::new(&icons::MORE_HORIZONTAL)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .label("Title actions")
+        .expanded(open)
+        .on_press(move |s: &mut State| s.open_library_menu(press_folder.clone(), None))
+        .build(kit())
+        .key(trigger_key);
+    Menu::new(menu_key)
+        .label(format!("Actions for {}", title.name()))
+        .trigger(trigger)
+        .min_width(240.0)
+        .open(open)
+        .on_close(move |s: &mut State| s.close_library_menu(&close_folder))
+        .build_trigger(kit())
+}
+
+fn library_actions_overlay(s: &State, layer: &mut Vec<El>) {
+    let Some(open_menu) = &s.actions.library_menu else {
+        return;
+    };
+    let Some(title) = s
+        .shelf(Side::Local)
+        .titles
+        .value
+        .as_ref()
+        .and_then(|titles| titles.iter().find(|title| title.folder == open_menu.folder))
+    else {
+        return;
+    };
+    let folder = title.folder.clone();
+    let trigger_key = actions::library_menu_trigger_key(&folder);
+    let close_folder = folder.clone();
+    let mut menu = Menu::new(format!("{trigger_key}-menu"))
+        .label(format!("Actions for {}", title.name()))
+        .open(true)
+        .min_width(240.0)
+        .on_close(move |s: &mut State| s.close_library_menu(&close_folder));
+    if let Some((x, y)) = open_menu.point {
+        menu = menu.at(x, y);
+    }
+    let open_title = title.clone();
+    menu = menu.item(
+        MenuItem::new("Open project")
+            .key(format!("{trigger_key}-open"))
+            .icon(&icons::FILM)
+            .on_select(move |s: &mut State| {
+                s.open_project(open_title.clone(), Side::Local);
+            }),
+    );
+    if title.imdb().is_some() {
+        let art_title = title.clone();
+        menu = menu.item(
+            MenuItem::new("Edit artwork")
+                .key(format!("{trigger_key}-artwork"))
+                .icon(&icons::LAYERS)
+                .on_select(move |s: &mut State| {
+                    s.open_project(art_title.clone(), Side::Local);
+                    s.open_artwork("poster");
+                }),
+        );
+    }
+    let can_cleanup = actions::title_has_cleanup(title, s.kind)
+        && !s.actions.busy
+        && !s.offline
+        && s.actions.delete.is_none()
+        && s.actions.cleanup.is_none()
+        && s.active_title_job(title, s.kind).is_none();
+    let cleanup_title = title.clone();
+    menu.separator()
+        .item(
+            MenuItem::new("Remove empty local folders…")
+                .key(format!("{trigger_key}-cleanup"))
+                .icon(&icons::FOLDER)
+                .danger(true)
+                .disabled(!can_cleanup)
+                .on_select(move |s: &mut State| {
+                    s.begin_cleanup_title(&cleanup_title);
+                }),
+        )
+        .build_overlay(kit(), layer);
 }
 
 pub fn job_text(job: &Job) -> String {

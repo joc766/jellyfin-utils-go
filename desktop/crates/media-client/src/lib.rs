@@ -68,6 +68,24 @@ impl Tree {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CleanupStatus {
+    Empty,
+    Occupied,
+    Missing,
+    Busy,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderCleanup {
+    pub status: CleanupStatus,
+    #[serde(default)]
+    pub ignored_files: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Title {
@@ -80,6 +98,12 @@ pub struct Title {
     pub raw_folder: String,
     #[serde(default)]
     pub compressed_folder: String,
+    #[serde(default)]
+    pub raw_cleanup: Option<FolderCleanup>,
+    #[serde(default)]
+    pub compressed_cleanup: Option<FolderCleanup>,
+    #[serde(default)]
+    pub empty: bool,
     #[serde(default)]
     pub artwork_only: bool,
     pub artwork: Option<String>,
@@ -209,6 +233,12 @@ pub struct Inventory {
     pub local_folder: String,
     #[serde(default)]
     pub remote_folder: String,
+    #[serde(default)]
+    pub local_present: bool,
+    #[serde(default)]
+    pub remote_present: bool,
+    #[serde(default)]
+    pub cleanup: Option<FolderCleanup>,
     pub local_error: Option<String>,
     pub remote_error: Option<String>,
     pub fingerprint: Option<String>,
@@ -568,6 +598,50 @@ impl Client {
         .json()
         .await
         .map_err(|e| format!("Outcome unknown. Refresh the title: {}", e.without_url()))
+    }
+
+    pub async fn delete_file(&self, side: Side, file: &FileCopy) -> Result<()> {
+        let response = self
+            .http
+            .delete(self.url("library/file", &[]))
+            .json(&json!({
+                "side": side.wire(), "path": file.path,
+                "revision": file.revision, "permanent": true
+            }))
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+            .map_err(|e| {
+                format!(
+                    "Outcome unknown. Refresh the project before trying again: {}",
+                    e.without_url()
+                )
+            })?;
+        if response.status().is_server_error() {
+            return Err(format!(
+                "Outcome unknown. Refresh the project before trying again ({}).",
+                response.status()
+            ));
+        }
+        checked(response).await?;
+        Ok(())
+    }
+
+    pub async fn remove_empty_folders(
+        &self,
+        kind: Kind,
+        folder: &str,
+        trees: &[Tree],
+    ) -> Result<()> {
+        let trees: Vec<_> = trees.iter().map(|tree| tree.wire()).collect();
+        self.post(
+            "library/remove-empty",
+            &[],
+            json!({ "kind": kind.wire(), "folder": folder, "trees": trees }),
+            true,
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn upload(

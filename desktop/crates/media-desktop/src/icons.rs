@@ -168,6 +168,24 @@ pub static ACTIVITY: Icon = Icon {
     body: r#"<path d="M3 12h4l2.5-7 5 14 2.5-7h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static MORE_HORIZONTAL: Icon = Icon {
+    name: "mm-more-horizontal",
+    view: 24.0,
+    body: r#"<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>"#,
+};
+
+pub static TRASH: Icon = Icon {
+    name: "mm-trash",
+    view: 24.0,
+    body: r#"<path d="M4 7h16m-10 4v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static FOLDER: Icon = Icon {
+    name: "mm-folder",
+    view: 24.0,
+    body: r#"<path d="M3 6.5h6l2 2h10v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static DISC: Icon = Icon {
     name: "mm-disc",
     view: 24.0,

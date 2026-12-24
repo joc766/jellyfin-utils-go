@@ -272,11 +272,39 @@ func (s server) removeUnbackedTitle(ctx context.Context, p transferPlan, in fold
 	return s.removeSnapshotFolders(found)
 }
 
-type emptyTitleRequest struct{ Kind, Folder string }
+type emptyTitleRequest struct {
+	Kind, Folder string
+	Trees        []string `json:",omitempty"`
+}
 
-// removeEmptyTitle deletes leftover title folders that hold only ignored
-// files such as .DS_Store, and the catalog record of a title whose files are
-// already gone. Any real local file blocks the deletion.
+func (s server) titleHasActiveJob(kind string, names []string) bool {
+	if s.queue == nil {
+		return false
+	}
+	for _, job := range s.queue.List() {
+		if job.Finished || job.Media == nil {
+			continue
+		}
+		for _, name := range names {
+			if name == "" {
+				continue
+			}
+			for _, tree := range []string{"raw", "compressed"} {
+				prefix := tree + "/" + kind + "/" + name + "/"
+				if job.Media.Folder == name || strings.HasPrefix(job.Media.Input, prefix) ||
+					strings.HasPrefix(job.Media.Output, prefix) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// removeEmptyTitle deletes leftover local title folders that hold only
+// configured ignored files such as .DS_Store. Omitting Trees removes every
+// empty folder; naming Trees removes only those folders and keeps any title
+// that still has meaningful local content.
 func (s server) removeEmptyTitle(w http.ResponseWriter, r *http.Request) {
 	if checkSettingsOrigin.Check(r) != nil {
 		http.Error(w, "Use the panel to delete a local title", 403)
@@ -289,16 +317,28 @@ func (s server) removeEmptyTitle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Choose a local title to delete", 400)
 		return
 	}
+	trees := []string{"raw", "compressed"}
+	if len(in.Trees) > 0 {
+		trees = in.Trees
+		seen := map[string]bool{}
+		for _, tree := range trees {
+			if (tree != "raw" && tree != "compressed") || seen[tree] {
+				http.Error(w, "Choose raw or compressed folders to delete", 400)
+				return
+			}
+			seen[tree] = true
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := s.removeEmptyFolders(ctx, in.Kind, in.Folder); err != nil {
+	if err := s.removeEmptyFolders(ctx, in.Kind, in.Folder, trees); err != nil {
 		http.Error(w, err.Error(), 409)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s server) removeEmptyFolders(ctx context.Context, kind, folder string) error {
+func (s server) removeEmptyFolders(ctx context.Context, kind, folder string, selected []string) error {
 	ignored := s.ignoredFiles()
 	titles, err := s.localLibraryTitles(kind, false)
 	if err != nil {
@@ -306,23 +346,37 @@ func (s server) removeEmptyFolders(ctx context.Context, kind, folder string) err
 	}
 	mergeLibraryTitles(titles)
 	title := matchingLibraryTitle(titles, folder)
+	actual := map[string]string{"raw": title.RawFolder, "compressed": title.CompressedFolder}
 	names := []string{folder}
+	for _, tree := range []string{"raw", "compressed"} {
+		if name := actual[tree]; name != "" && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	if s.titleHasActiveJob(kind, names) {
+		return fmt.Errorf("a queued or running job still uses this title")
+	}
 	var found []backupInventory
 	var protected []string
+	preserveCatalog := false
 	for _, tree := range []string{"raw", "compressed"} {
-		name := title.RawFolder
-		if tree == "compressed" {
-			name = title.CompressedFolder
-		}
 		protected = append(protected, filepath.Join(s.root, tree, kind, folder))
+		name := actual[tree]
 		if name == "" {
 			continue
 		}
-		names = append(names, name)
 		rel := path.Join(tree, kind, name)
 		local, err := s.path(rel)
 		if err != nil {
 			return err
+		}
+		protected = append(protected, local)
+		if !slices.Contains(selected, tree) {
+			cleanup := inspectFolderCleanup(local, ignored)
+			if cleanup.Status != cleanupEmpty && cleanup.Status != cleanupMissing {
+				preserveCatalog = true
+			}
+			continue
 		}
 		entries, err := localBackupEntries(local)
 		if err != nil {
@@ -333,21 +387,7 @@ func (s server) removeEmptyFolders(ctx context.Context, kind, folder string) err
 				return fmt.Errorf("%s still contains %s", rel, entry.Name)
 			}
 		}
-		protected = append(protected, local)
 		found = append(found, backupInventory{Pair: backupPair{Local: rel}, Local: entries})
-	}
-	for _, job := range s.queue.List() {
-		if job.Finished || job.Media == nil {
-			continue
-		}
-		for _, name := range names {
-			if job.Media.Folder == name || strings.HasPrefix(job.Media.Input, "raw/"+kind+"/"+name+"/") ||
-				strings.HasPrefix(job.Media.Input, "compressed/"+kind+"/"+name+"/") ||
-				strings.HasPrefix(job.Media.Output, "raw/"+kind+"/"+name+"/") ||
-				strings.HasPrefix(job.Media.Output, "compressed/"+kind+"/"+name+"/") {
-				return fmt.Errorf("a queued or running job still uses this title")
-			}
-		}
 	}
 	release, err := s.queue.ReservePaths(protected...)
 	if err != nil {
@@ -357,13 +397,22 @@ func (s server) removeEmptyFolders(ctx context.Context, kind, folder string) err
 	if err := s.removeSnapshotFolders(found); err != nil {
 		return err
 	}
-	if kind == "movie" {
-		s.catalog.mu.Lock()
-		defer s.catalog.mu.Unlock()
-		for _, name := range names {
-			if _, err := s.catalog.db.Exec("DELETE FROM movies WHERE folder=?", name); err != nil {
-				return err
-			}
+	if kind != "movie" || s.catalog == nil || preserveCatalog {
+		return nil
+	}
+	// Keep catalog metadata if meaningful local content remains or appeared
+	// while the confirmed folders were being removed.
+	for _, tree := range []string{"raw", "compressed"} {
+		cleanup := s.localFolderCleanup(kind, tree, actual[tree], ignored)
+		if cleanup.Status != cleanupMissing && cleanup.Status != cleanupEmpty {
+			return nil
+		}
+	}
+	s.catalog.mu.Lock()
+	defer s.catalog.mu.Unlock()
+	for _, name := range names {
+		if _, err := s.catalog.db.Exec("DELETE FROM movies WHERE folder=?", name); err != nil {
+			return err
 		}
 	}
 	return nil

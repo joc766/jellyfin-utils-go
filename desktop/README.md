@@ -25,6 +25,10 @@ Library and title pages show a highlighted bottom bar for the currently running 
 
 In a title project, the arrow between file cards opens a single-file **Upload** or **Download** review. Missing copies point toward the destination. For a differing pair, a known local revision change (or a newer local modification time when no verified revisions were seen in this project) can suggest uploading. Existing Jellyfin destinations require explicit replacement approval. Tagged filenames are preserved by default.
 
+Right-click a project file card or the file information panel to open its actions at the pointer, or use the **•••** button on the card or inspector header. Delete local or Jellyfin files permanently from that menu, or choose **File information** and the available upload/download action. Deletion is revision-pinned, disabled while that file has active queue work, and asks for confirmation; when no other verified copy exists, it explains what could be lost and requires an acknowledgement. Successful deletion refreshes the project and closes that copy's inspector tab.
+
+When a local Raw or Compressed folder holds only empty directories and the server's configured ignored files (`.DS_Store` by default), the project shows an **Empty local folders** callout with **Clean up**. Local title cards show an **Empty** badge and expose the same cleanup from their **•••** or right-click menu. Confirmation lists the affected folders and ignored-file count with an expandable file list; it never offers to delete populated folders. Cleanup is disabled while the title has active queue work, rechecks the folders and queue before submitting, and keeps the catalog record if meaningful local content remains or cannot be checked. If only Jellyfin content remains, or its availability is unknown, the project stays open; if nothing remains, it returns to Library.
+
 Edit a local video's version tag from the inspector Summary, or start a Sample or Full VMAF test from the local compressed file's VMAF section. Click the project poster or thumbnail to choose artwork from TMDb or OMDb in a larger preview gallery. A provider dropdown remembers your last choice, **Save locally** stores artwork without uploading, and **Upload to Jellyfin** saves, checks the destination and queues the upload in one step; replacing existing Jellyfin artwork requires explicit confirmation. Arrow keys browse TMDb candidates, Cmd/Ctrl+Enter uploads, Cmd/Ctrl+S saves locally and Cmd/Ctrl+F focuses the OMDb search. Artwork selection is keyed to the project's IMDb ID.
 
 Queue → History pages through retained jobs with title/filename search, type and outcome filters, and expandable details. The app shows in-app notifications for successful and failed jobs it was following, including jobs that finish while the Mac sleeps. **Open web app** still provides encode and disc workflows, settings, and cleanup.
@@ -32,7 +36,10 @@ Queue → History pages through retained jobs with title/filename search, type a
 ```sh
 cargo test --locked
 cargo run --locked -p media-desktop -- --scene library --snap /path/to/library.png
+cargo run --locked -p media-desktop -- --scene library-cleanup --snap /path/to/library-cleanup.png
 cargo run --locked -p media-desktop -- --scene project --snap /path/to/project.png
+cargo run --locked -p media-desktop -- --scene project-cleanup --snap /path/to/project-cleanup.png
+cargo run --locked -p media-desktop -- --scene project-cleanup-dialog --snap /path/to/project-cleanup-dialog.png
 cargo run --locked -p media-desktop -- --scene queue --snap /path/to/queue.png
 MEDIA_MANAGER_URL=http://jacks-mac-mini:8080 cargo test --locked -p media-client --test contract live_library_queue_and_ranges -- --ignored --nocapture
 MEDIA_MANAGER_URL=http://jacks-mac-mini:8080 cargo test --locked -p media-desktop live_posters_decode_for_both_locations -- --ignored --nocapture

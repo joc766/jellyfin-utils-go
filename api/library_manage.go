@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -16,17 +17,33 @@ import (
 	"time"
 )
 
+const (
+	cleanupEmpty       = "empty"
+	cleanupOccupied    = "occupied"
+	cleanupMissing     = "missing"
+	cleanupBusy        = "busy"
+	cleanupUnavailable = "unavailable"
+)
+
+// folderCleanup reports whether a local title directory contains only empty
+// directories and configured ignored clutter files such as .DS_Store.
+type folderCleanup struct {
+	Status       string   `json:"status"`
+	IgnoredFiles []string `json:"ignoredFiles,omitempty"`
+}
+
 type libraryTitle struct {
 	VMAF                                []vmafResult `json:",omitempty"`
 	Folder, RawFolder, CompressedFolder string
 	Raw, Compressed                     bool
-	Artwork                             string `json:",omitempty"`
-	Thumb                               string `json:",omitempty"`
-	HasPoster                           bool   `json:",omitempty"`
-	PosterPath                          string `json:",omitempty"`
-	SelectedPoster                      bool   `json:",omitempty"`
-	ArtworkOnly                         bool   `json:",omitempty"`
-	Empty                               bool   `json:",omitempty"`
+	RawCleanup, CompressedCleanup       *folderCleanup `json:",omitempty"`
+	Artwork                             string         `json:",omitempty"`
+	Thumb                               string         `json:",omitempty"`
+	HasPoster                           bool           `json:",omitempty"`
+	PosterPath                          string         `json:",omitempty"`
+	SelectedPoster                      bool           `json:",omitempty"`
+	ArtworkOnly                         bool           `json:",omitempty"`
+	Empty                               bool           `json:",omitempty"`
 }
 
 var titleIMDb = regexp.MustCompile(`(?i)\[(?:imdbid-)?(tt[0-9]{5,12})\]$`)
@@ -54,6 +71,7 @@ func mergeLibraryTitles(titles map[string]libraryTitle) {
 		}
 		compressed.Raw = true
 		compressed.RawFolder = raw.Folder
+		compressed.RawCleanup = raw.RawCleanup
 		compressed.ArtworkOnly = compressed.ArtworkOnly && raw.ArtworkOnly
 		compressed.Empty = compressed.Empty && raw.Empty
 		if compressed.Artwork == "" {
@@ -67,7 +85,7 @@ func mergeLibraryTitles(titles map[string]libraryTitle) {
 	}
 }
 
-func addLibraryFolder(titles map[string]libraryTitle, tree, kind, folder, artwork, thumb string, artworkOnly, empty bool) {
+func addLibraryFolder(titles map[string]libraryTitle, tree, kind, folder, artwork, thumb string, artworkOnly, empty bool, cleanup *folderCleanup) {
 	title, exists := titles[folder]
 	title.Folder = folder
 	title.ArtworkOnly = artworkOnly && (!exists || title.ArtworkOnly)
@@ -75,9 +93,11 @@ func addLibraryFolder(titles map[string]libraryTitle, tree, kind, folder, artwor
 	if tree == "raw" {
 		title.Raw = true
 		title.RawFolder = folder
+		title.RawCleanup = cleanup
 	} else {
 		title.Compressed = true
 		title.CompressedFolder = folder
+		title.CompressedCleanup = cleanup
 	}
 	if artwork != "" && (title.Artwork == "" || tree == "compressed") {
 		title.Artwork = path.Join(tree, kind, folder, artwork)
@@ -109,12 +129,16 @@ func (s server) localLibraryTitles(kind string, withArtwork bool) (map[string]li
 			}
 			var artwork, thumb string
 			var artworkOnly, empty bool
+			var cleanup *folderCleanup
 			if withArtwork {
-				files, _ := os.ReadDir(filepath.Join(dir, entry.Name()))
+				folderPath := filepath.Join(dir, entry.Name())
+				files, _ := os.ReadDir(folderPath)
 				artwork, thumb, artworkOnly = folderArtwork(files, ignored)
-				empty = folderEmpty(filepath.Join(dir, entry.Name()), ignored)
+				inspected := inspectFolderCleanup(folderPath, ignored)
+				cleanup = &inspected
+				empty = inspected.Status == cleanupEmpty
 			}
-			addLibraryFolder(titles, tree, kind, entry.Name(), artwork, thumb, artworkOnly, empty)
+			addLibraryFolder(titles, tree, kind, entry.Name(), artwork, thumb, artworkOnly, empty, cleanup)
 		}
 	}
 	return titles, nil
@@ -154,23 +178,52 @@ func folderArtwork(files []os.DirEntry, ignored []string) (cover, thumb string, 
 
 // A folder is empty when it holds only ignored clutter files. Symlinks,
 // special files and unreadable entries are never treated as disposable.
-func folderEmpty(dir string, ignored []string) bool {
-	empty := true
-	_ = filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+func inspectFolderCleanup(dir string, ignored []string) folderCleanup {
+	cleanup := folderCleanup{Status: cleanupEmpty}
+	info, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return folderCleanup{Status: cleanupMissing}
+	}
+	if err != nil || !info.IsDir() {
+		return folderCleanup{Status: cleanupUnavailable}
+	}
+	_ = filepath.WalkDir(dir, func(filename string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			empty = false
+			cleanup.Status = cleanupUnavailable
 			return filepath.SkipAll
 		}
 		if entry.IsDir() {
 			return nil
 		}
-		if !entry.Type().IsRegular() || !slices.Contains(ignored, entry.Name()) {
-			empty = false
+		if !entry.Type().IsRegular() {
+			cleanup.Status = cleanupOccupied
 			return filepath.SkipAll
 		}
-		return nil
+		if slices.Contains(ignored, entry.Name()) {
+			if rel, err := filepath.Rel(dir, filename); err == nil {
+				cleanup.IgnoredFiles = append(cleanup.IgnoredFiles, filepath.ToSlash(rel))
+			}
+			return nil
+		}
+		cleanup.Status = cleanupOccupied
+		return filepath.SkipAll
 	})
-	return empty
+	return cleanup
+}
+
+func (s server) localFolderCleanup(kind, tree, folder string, ignored []string) folderCleanup {
+	if folder == "" {
+		return folderCleanup{Status: cleanupMissing}
+	}
+	rel := path.Join(tree, kind, folder)
+	if !validLibraryPath(rel, 3) {
+		return folderCleanup{Status: cleanupUnavailable}
+	}
+	dir, err := s.path(rel)
+	if err != nil {
+		return folderCleanup{Status: cleanupUnavailable}
+	}
+	return inspectFolderCleanup(dir, ignored)
 }
 
 func (s server) libraryTitles(w http.ResponseWriter, r *http.Request) {
@@ -275,7 +328,7 @@ done
 			return nil, fmt.Errorf("invalid remote title listing")
 		}
 		for i := 0; i < len(parts); i += 4 {
-			addLibraryFolder(titles, parts[i], kind, parts[i+1], parts[i+2], parts[i+3], false, false)
+			addLibraryFolder(titles, parts[i], kind, parts[i+1], parts[i+2], parts[i+3], false, false, nil)
 		}
 	}
 	return titles, nil
