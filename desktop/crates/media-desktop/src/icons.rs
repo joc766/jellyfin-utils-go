@@ -42,6 +42,12 @@ pub static ARROW_RIGHT: Icon = Icon {
     body: r#"<path d="M5 12h14m-6-6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static EXTERNAL_LINK: Icon = Icon {
+    name: "mm-external-link",
+    view: 24.0,
+    body: r#"<path d="M13 5h6v6m0-6-9 9m8-1v6H5V6h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static PENCIL: Icon = Icon {
     name: "mm-pencil",
     view: 24.0,
@@ -112,6 +118,12 @@ pub static REFRESH: Icon = Icon {
     name: "mm-refresh",
     view: 24.0,
     body: r#"<path d="M20 11a8 8 0 0 0-15-3M4 4v4h4M4 13a8 8 0 0 0 15 3m1-4v4h-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static CHECK: Icon = Icon {
+    name: "mm-check",
+    view: 24.0,
+    body: r#"<path d="m5 12 4.5 4.5L19 7" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 pub static FILM: Icon = Icon {

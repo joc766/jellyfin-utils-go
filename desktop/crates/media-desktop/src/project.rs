@@ -1,11 +1,13 @@
 use media_client::{FileCopy, Job, Kind, Quality, Side, Stream, Tag, TitleFile, Tree};
-use rune::tok::{self, type_};
+use rune::tok::type_;
 use rune::{
-    Align, Color, Curve, Easing, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el, row, text,
+    Align, Color, Cursor, Curve, Easing, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el,
+    row, text,
 };
+use rune_kit_core::Badge;
 
 use crate::icons;
-use crate::library::{image, search_field, tree_name, version_tabs};
+use crate::library::{image, tree_name};
 use crate::player::Preview;
 use crate::state::{Inspection, InspectorSection, Project, State, actions};
 use crate::view::{
@@ -103,40 +105,47 @@ fn page(s: &State, project: &Project) -> El {
         .poster
         .as_ref()
         .or_else(|| s.shelf(project.side).posters.get(&project.title.folder));
-    let artwork = col().gap(6.0).child(body("Artwork")).child(
-        row()
-            .gap(10.0)
-            .child(
-                col()
-                    .gap(4.0)
-                    .child(
-                        interactive(image(poster, (78.0, 117.0), "Poster"))
-                            .key("edit-poster")
-                            .role("button")
-                            .label("Choose poster artwork")
-                            .focusable(true)
-                            .on_press(|s: &mut State| s.open_artwork("poster"))
-                            .disabled(s.offline),
-                    )
-                    .child(muted("Poster")),
-            )
-            .child(
-                col()
-                    .gap(4.0)
-                    .child(
-                        interactive(image(project.thumb.as_ref(), (208.0, 117.0), "Thumb"))
-                            .key("edit-thumb")
-                            .role("button")
-                            .label("Choose thumbnail artwork")
-                            .focusable(true)
-                            .on_press(|s: &mut State| s.open_artwork("thumb"))
-                            .disabled(s.offline),
-                    )
-                    .child(muted("Thumb")),
-            ),
-    );
+    let artwork = col()
+        .max_w_frac(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(body("Artwork"))
+        .child(
+            row()
+                .gap(10.0)
+                .flex_wrap()
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(
+                            interactive(image(poster, (78.0, 117.0), "Poster"))
+                                .key("edit-poster")
+                                .role("button")
+                                .label("Choose poster artwork")
+                                .focusable(true)
+                                .on_press(|s: &mut State| s.open_artwork("poster"))
+                                .disabled(s.offline),
+                        )
+                        .child(muted("Poster")),
+                )
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(
+                            interactive(image(project.thumb.as_ref(), (208.0, 117.0), "Thumb"))
+                                .key("edit-thumb")
+                                .role("button")
+                                .label("Choose thumbnail artwork")
+                                .focusable(true)
+                                .on_press(|s: &mut State| s.open_artwork("thumb"))
+                                .disabled(s.offline),
+                        )
+                        .child(muted("Thumb")),
+                ),
+        );
     let hero = row()
         .w_full()
+        .flex_wrap()
         .padding(16.0)
         .gap(16.0)
         .radius(10.0)
@@ -152,6 +161,7 @@ fn page(s: &State, project: &Project) -> El {
         .child(
             row()
                 .gap(8.0)
+                .flex_wrap()
                 .child(icon_text_button(
                     "back-library",
                     "Back to Library",
@@ -266,95 +276,102 @@ fn job_location(
 }
 
 fn files(s: &State, project: &Project) -> El {
-    let mut pane = col()
+    col()
         .key("files")
+        .w_full()
+        .gap(10.0)
+        .children(load_status(&s.detail, "file comparison").map(|status| status.key("file-status")))
+        .child(file_section(s, Tree::Raw, project.raw_open))
+        .child(file_section(s, Tree::Compressed, project.compressed_open))
+}
+
+fn file_section(s: &State, tree: Tree, open: bool) -> El {
+    let section_key = format!("files-{}", tree.wire());
+    let content_key = format!("{section_key}-content");
+    let pane = col()
+        .key(section_key)
         .w_full()
         .padding(14.0)
         .gap(9.0)
         .radius(10.0)
-        .fill(theme().control_track);
-    let inventory = s.detail.value.as_ref().and_then(|detail| {
-        detail
-            .inventories
-            .iter()
-            .find(|inv| inv.tree == project.tree)
-    });
+        .fill(theme().control_track)
+        .child(
+            row()
+                .key(format!("toggle-files-{}", tree.wire()))
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .role("button")
+                .label(tree_name(tree))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .expanded(open)
+                .controls(content_key.clone())
+                .on_press(move |s: &mut State| {
+                    if let Some(project) = &mut s.project {
+                        let expanded = match tree {
+                            Tree::Raw => &mut project.raw_open,
+                            Tree::Compressed => &mut project.compressed_open,
+                        };
+                        *expanded = !*expanded;
+                    }
+                })
+                .child(
+                    glyph(
+                        if open {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::CHEVRON_RIGHT
+                        },
+                        15.0,
+                        theme().text_secondary,
+                    )
+                    .a11y_hidden(),
+                )
+                .child(heading(tree_name(tree))),
+        );
+    if !open {
+        return pane;
+    }
+    let inventory = s
+        .detail
+        .value
+        .as_ref()
+        .and_then(|detail| detail.inventories.iter().find(|inv| inv.tree == tree));
     let local_error = inventory.and_then(|inv| inv.local_error.as_deref());
     let remote_error = inventory.and_then(|inv| inv.remote_error.as_deref());
-    let query = project.query.text.trim().to_lowercase();
-    let mut matching: Vec<_> = s
+    let mut files: Vec<_> = s
         .detail
         .value
         .iter()
         .flat_map(|detail| &detail.files)
-        .filter(|file| {
-            file.tree == project.tree
-                && (!project.missing_only
-                    || (local_error.is_none()
-                        && remote_error.is_none()
-                        && file.remote.is_none()
-                        && file
-                            .local
-                            .as_ref()
-                            .is_some_and(|copy| copy.is_video() && !copy.read_only)))
-                && (file.name.to_lowercase().contains(&query)
-                    || file_label(s, file).to_lowercase().contains(&query)
-                    || file
-                        .remote
-                        .as_ref()
-                        .is_some_and(|copy| copy.name.to_lowercase().contains(&query)))
-        })
+        .filter(|file| file.tree == tree)
         .collect();
-    matching
-        .sort_by_cached_key(|file| (file_label(s, file).to_lowercase(), file.name.to_lowercase()));
-    pane = pane
-        .child(heading(format!("Files · {}", matching.len())))
-        .child(version_tabs(project.tree))
-        .child(
-            row()
-                .gap(8.0)
-                .child(
-                    search_field(
-                        "file-search",
-                        "Find files",
-                        &project.query,
-                        |s: &mut State| {
-                            &mut s.project.as_mut().expect("project search field").query
-                        },
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(button(
-                    "not-on-jellyfin",
-                    "Not on Jellyfin",
-                    project.missing_only,
-                    |s| {
-                        if let Some(project) = &mut s.project {
-                            project.missing_only = !project.missing_only;
-                        }
-                    },
-                )),
-        );
-    if let Some(status) = load_status(&s.detail, "file comparison") {
-        pane = pane.child(status);
-    }
+    files.sort_by_cached_key(|file| (file_label(s, file).to_lowercase(), file.name.to_lowercase()));
+    let mut content = col().key(content_key).gap(9.0);
     for (side, error) in [(Side::Local, local_error), (Side::Remote, remote_error)] {
         if let Some(error) = error {
-            pane = pane.child(
+            content = content.child(
                 text(format!("{side}: {error}"))
+                    .key(format!("inventory-error-{side}"))
                     .color(theme().text_secondary)
                     .wrap(),
             );
         }
     }
-    if matching.is_empty() && s.detail.value.is_some() {
-        pane = pane.child(muted("No files match this view."));
+    if files.is_empty()
+        && s.detail.value.is_some()
+        && local_error.is_none()
+        && remote_error.is_none()
+    {
+        content = content.child(muted("No files.").key("empty"));
     }
-    pane.children(
-        matching
-            .into_iter()
-            .map(|file| file_row(s, file, local_error.is_some(), remote_error.is_some())),
+    pane.child(
+        content.children(
+            files
+                .into_iter()
+                .map(|file| file_row(s, file, local_error.is_some(), remote_error.is_some())),
+        ),
     )
 }
 
@@ -436,7 +453,7 @@ fn file_row(s: &State, file: &TitleFile, local_error: bool, remote_error: bool) 
         .help(label)
         .disabled(s.offline)
     });
-    let mut card = col()
+    col()
         .key(file.id.clone())
         .w_full()
         .gap(6.0)
@@ -448,45 +465,32 @@ fn file_row(s: &State, file: &TitleFile, local_error: bool, remote_error: bool) 
                 .child(location(s, file, &label, Side::Local, local_error))
                 .child(col().w(32.0).shrink_by(0.0).center().children(arrow))
                 .child(location(s, file, &label, Side::Remote, remote_error)),
-        );
-    if let Some(source) = &file.source {
-        if let Some(path) = &source.path {
-            card = card.child(muted(format!(
-                "Raw source ({}) · {}",
-                source.kind,
-                path.rsplit('/').next().unwrap_or(path)
-            )));
-        } else if source.kind == "none" {
-            card = card.child(muted("No Raw source linked"));
-        }
-    }
-    card
+        )
 }
 
 fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: bool) -> El {
-    let copy = match side {
-        Side::Local => &file.local,
-        Side::Remote => &file.remote,
+    let (copy, side_icon, fill, border, ink) = match side {
+        Side::Local => (&file.local, &icons::LOCAL, 0x172b43, 0x2b4a69, 0x95bfff),
+        Side::Remote => (&file.remote, &icons::REMOTE, 0x142f2b, 0x28514a, 0x8acabb),
     };
+    let fill = Color::srgb(fill);
+    let border = Color::srgb(border);
+    let ink = Color::srgb(ink);
     let panel = col()
         .grow(1.0)
         .min_w(0.0)
         .padding(10.0)
         .gap(5.0)
         .radius(7.0)
-        .fill(theme().bg);
-    let side_icon = if side == Side::Local {
-        &icons::LOCAL
-    } else {
-        &icons::REMOTE
-    };
+        .fill(fill)
+        .border(1.0, border);
     let Some(copy) = copy else {
         return panel
             .child(
                 row()
                     .gap(6.0)
                     .items_center()
-                    .child(glyph(side_icon, 15.0, theme().text_secondary))
+                    .child(glyph(side_icon, 15.0, ink))
                     .child(body(side.to_string())),
             )
             .child(muted(if unavailable {
@@ -507,29 +511,32 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
     let mut header = row()
         .items_center()
         .gap(6.0)
-        .child(glyph(side_icon, 15.0, theme().text_secondary))
+        .child(glyph(side_icon, 15.0, ink))
         .child(body(side.to_string()));
     if queued > 0 {
         header = header.child(interactive(
-            el().key(format!("queued-{side}-{}", file.id))
+            crate::view::queued_badge(format!("{queued} queued"))
+                .key(format!("queued-{side}-{}", file.id))
                 .role("button")
                 .label(format!("{queued} queued · Open queue"))
                 .focusable(true)
-                .px(6.0)
-                .h(20.0)
-                .items_center()
-                .radius(10.0)
-                .fill(theme().control_track)
-                .on_press(|s: &mut State| s.open_queue())
-                .child(
-                    text(format!("{queued} queued"))
-                        .font(type_::LABEL)
-                        .color(tok::accent(0, true)),
-                ),
+                .on_press(|s: &mut State| s.open_queue()),
         ));
     }
     header = header.child(el().key("copy-header-spacer").grow(1.0));
-    let mut body_col = col()
+    let mut facts = row()
+        .key("copy-facts")
+        .gap(6.0)
+        .items_center()
+        .child(muted(size(copy.bytes)).shrink_by(0.0));
+    if let Some(score) = primary_vmaf(copy) {
+        facts = facts.child(vmaf_badge(score).key("copy-vmaf"));
+        let extra = copy.vmaf.len().saturating_sub(1);
+        if extra > 0 {
+            facts = facts.child(muted(format!("+{extra} tests")).key("copy-extra-tests"));
+        }
+    }
+    let body_col = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(4.0)
@@ -539,19 +546,7 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
         } else {
             &copy.name
         }))
-        .child(muted(size(copy.bytes)));
-    if let Some(score) = primary_vmaf(copy) {
-        let extra = copy.vmaf.len().saturating_sub(1);
-        let mut row = row()
-            .key("copy-vmaf")
-            .gap(6.0)
-            .items_center()
-            .child(vmaf_badge(score));
-        if extra > 0 {
-            row = row.child(muted(format!("+{extra} tests")).key("copy-extra-tests"));
-        }
-        body_col = body_col.child(row);
-    }
+        .child(facts);
     let mut card = row()
         .grow(1.0)
         .min_w(0.0)
@@ -559,7 +554,8 @@ fn location(s: &State, file: &TitleFile, label: &str, side: Side, unavailable: b
         .gap(10.0)
         .items_center()
         .radius(7.0)
-        .fill(theme().bg)
+        .fill(fill)
+        .border(1.0, border)
         .child(body_col);
     if let Some(job) = active_job {
         card = card.child(
@@ -655,17 +651,18 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
                 .child(badges),
         );
     let mut summary = col().child(numeric_property("Size", size(info.copy.bytes)));
-    let jobs = s
-        .detail
-        .value
-        .as_ref()
-        .and_then(|detail| {
-            detail.files.iter().find(|file| {
-                file.local
-                    .as_ref()
-                    .is_some_and(|copy| copy.path == info.copy.path)
-            })
+    let title_file = s.detail.value.as_ref().and_then(|detail| {
+        detail.files.iter().find(|file| {
+            let copy = match info.side {
+                Side::Local => &file.local,
+                Side::Remote => &file.remote,
+            };
+            copy.as_ref()
+                .is_some_and(|copy| copy.path == info.copy.path)
         })
+    });
+    let jobs = title_file
+        .filter(|_| info.side == Side::Local)
         .map_or_else(Vec::new, |file| file_jobs(s, file, Side::Local));
     if info.side == Side::Local
         && info.copy.is_video()
@@ -683,6 +680,16 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection]) -> El {
         } else {
             actions::tag_control(s, &info.copy)
         });
+    }
+    if let Some(source) = title_file.and_then(|file| file.source.as_ref()) {
+        if let Some(path) = &source.path {
+            summary = summary.child(property(
+                "Raw source",
+                format!("{} ({})", basename(path), source.kind),
+            ));
+        } else if source.kind == "none" {
+            summary = summary.child(property("Raw source", "Not linked"));
+        }
     }
     if info.copy.modified != 0
         && let Ok(date) = time::OffsetDateTime::from_unix_timestamp(info.copy.modified / 1000)
@@ -1079,17 +1086,10 @@ fn vmaf_tier(score: f64) -> (&'static str, Color) {
 fn vmaf_badge(test: &Quality) -> El {
     let (_, color) = vmaf_tier(test.score);
     let mode = if test.full { "Full" } else { "Sample" };
-    el().px(8.0)
-        .h(21.0)
-        .items_center()
-        .radius(10.5)
-        .fill(color.alpha(0.16))
-        .border(1.0, color.alpha(0.30))
-        .child(
-            text(format!("VMAF {:.1} · {mode}", test.score))
-                .font(type_::LABEL)
-                .color(color),
-        )
+    Badge::new(format!("VMAF {:.1} · {mode}", test.score))
+        .colors(color.alpha(0.16), color, Some(color.alpha(0.38)))
+        .truncate()
+        .build(crate::view::kit())
 }
 
 fn vmaf_clock(seconds: f64) -> String {

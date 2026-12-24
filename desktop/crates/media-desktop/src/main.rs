@@ -13,7 +13,7 @@ use rune::{App, AppSpec};
 use state::State;
 
 fn main() {
-    App::new(AppSpec {
+    let app = App::new(AppSpec {
         min_size: Some((830.0, 470.0)),
         setup: Some(State::setup),
         poll: Some(State::poll),
@@ -73,8 +73,10 @@ fn main() {
             ("queue", |state| state.fixture(true)),
         ],
         ..AppSpec::new("Media Manager", (1280.0, 800.0), State::new, view::app)
-    })
-    .on_power(|state, event, _| {
+    });
+    #[cfg(target_os = "macos")]
+    let app = app.titlebar(rune::Titlebar::new(view::TITLEBAR_HEIGHT).traffic_lights(10.0, 12.0));
+    app.on_power(|state, event, _| {
         if matches!(event, rune::PowerEvent::DidWake { user: true }) {
             state.refresh_jobs_on_wake();
         }
@@ -145,7 +147,7 @@ fn fixture_details() -> media_client::FileInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use media_client::{Kind, Side, Tree};
+    use media_client::{Kind, Side};
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
     fn demo(queue: bool) -> Runtime<State> {
@@ -166,6 +168,17 @@ mod tests {
             .unwrap_or_else(|| panic!("{key} is not visible"));
         app.pointer_down(x, y);
         app.pointer_up(x, y);
+        app.frame(1.0 / 60.0);
+    }
+
+    fn cmd_key(app: &mut Runtime<State>, key: char) {
+        app.key(KeyEvent {
+            key: Key::Command(key),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
         app.frame(1.0 / 60.0);
     }
 
@@ -288,6 +301,26 @@ mod tests {
     }
 
     #[test]
+    fn queue_switches_between_active_and_history_without_fading() {
+        let mut app = demo(false);
+        cmd_key(&mut app, '2');
+        click(&mut app, "history");
+        assert!(app.state.history_open);
+        assert!(
+            app.elements()
+                .iter()
+                .any(|node| node.key.as_deref() == Some("history-search") && node.opacity == 1.0)
+        );
+        click(&mut app, "active-jobs");
+        assert!(!app.state.history_open);
+        assert!(
+            app.elements()
+                .iter()
+                .any(|node| node.key.as_deref() == Some("job-list") && node.opacity == 1.0)
+        );
+    }
+
+    #[test]
     fn history_cards_show_timing_without_progress_and_filters_apply_on_confirmation() {
         let mut state = State::new();
         state.fixture(true);
@@ -305,6 +338,16 @@ mod tests {
         let mut app = Runtime::new(state, view::app, (960.0, 700.0), Env::new(true, 1.0));
         app.frame(0.0);
         assert!(app.find("job-217").is_some());
+        let nodes = app.elements();
+        let bottom = |key: &str| {
+            let rect = nodes
+                .iter()
+                .find(|node| node.key.as_deref() == Some(key))
+                .unwrap()
+                .rect;
+            rect[1] + rect[3]
+        };
+        assert!((bottom("job-217") - bottom("job-details-217") - 12.0).abs() < 1.0);
         assert!(app.find("history-outcome-failed").is_none());
         assert!(
             app.elements()
@@ -338,39 +381,221 @@ mod tests {
     }
 
     #[test]
-    fn library_and_queue_switch_through_the_toolbar() {
+    fn library_and_queue_switch_through_the_sidebar_in_both_sizes() {
         let mut app = demo(false);
-        for (key, queue_open) in [("queue", true), ("library", false)] {
-            click(&mut app, key);
-            assert_eq!(app.state.queue_open, queue_open);
+        for collapsed in [false, true] {
+            assert_eq!(app.state.sidebar_collapsed, collapsed);
+            let (_, link_y) = app.find("open-web").unwrap();
+            let (_, queue_y) = app.find("queue").unwrap();
+            let (_, toggle_y) = app.find("toggle-sidebar").unwrap();
+            assert!(link_y > queue_y + 300.0);
+            assert!(queue_y > toggle_y + 60.0);
+            for (key, queue_open) in [("queue", true), ("library", false)] {
+                click(&mut app, key);
+                assert_eq!(app.state.queue_open, queue_open);
+                let (current, previous) = if queue_open {
+                    ("queue-page", "library-page")
+                } else {
+                    ("library-page", "queue-page")
+                };
+                let nodes = app.elements();
+                assert!(
+                    nodes.iter().any(|node| {
+                        node.key.as_deref() == Some(current) && node.opacity == 1.0
+                    })
+                );
+                assert!(
+                    !nodes
+                        .iter()
+                        .any(|node| node.key.as_deref() == Some(previous))
+                );
+            }
+            click(&mut app, "toggle-sidebar");
         }
+        assert!(!app.state.sidebar_collapsed);
         assert!(app.state.project.is_none());
     }
 
     #[test]
-    fn both_shelves_are_visible_and_project_version_is_independent() {
+    fn keyboard_shortcuts_toggle_the_sidebar_and_switch_views() {
+        let mut app = demo(false);
+        let sidebar_width = |app: &Runtime<State>| {
+            app.elements()
+                .into_iter()
+                .find(|node| node.key.as_deref() == Some("navigation-sidebar"))
+                .unwrap()
+                .rect[2]
+        };
+        assert_eq!(sidebar_width(&app), 164.0);
+
+        click(&mut app, "library-search");
+        assert!(
+            app.elements()
+                .iter()
+                .any(|node| node.key.as_deref() == Some("library-search") && node.focused)
+        );
+        cmd_key(&mut app, 'b');
+        assert!(app.state.sidebar_collapsed);
+        app.settle_all();
+        app.frame(0.0);
+        assert_eq!(sidebar_width(&app), 52.0);
+
+        app.key(KeyEvent {
+            key: Key::Command('b'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        app.frame(1.0 / 60.0);
+        assert!(app.state.sidebar_collapsed);
+        cmd_key(&mut app, 'b');
+        assert!(!app.state.sidebar_collapsed);
+        app.settle_all();
+        app.frame(0.0);
+        assert_eq!(sidebar_width(&app), 164.0);
+
+        cmd_key(&mut app, '2');
+        assert!(app.state.queue_open);
+        assert!(app.find("queue-page").is_some());
+        assert!(app.find("library-page").is_none());
+
+        cmd_key(&mut app, '1');
+        assert!(!app.state.queue_open);
+        assert!(app.find("library-page").is_some());
+        assert!(app.find("queue-page").is_none());
+
+        click(&mut app, "title-Local drive-Example Movie (1976)");
+        assert!(app.state.project.is_some());
+        cmd_key(&mut app, '1');
+        assert!(app.state.project.is_none());
+        assert!(app.find("library-page").is_some());
+
+        click(&mut app, "title-Local drive-Example Movie (1976)");
+        assert!(app.state.project.is_some());
+        cmd_key(&mut app, '2');
+        assert!(app.state.queue_open);
+        cmd_key(&mut app, '1');
+        assert!(!app.state.queue_open);
+        assert!(app.state.project.is_some());
+    }
+
+    #[test]
+    fn cmd_f_focuses_the_library_search_when_the_library_is_open() {
+        let mut app = demo(false);
+        assert!(
+            !app.elements()
+                .iter()
+                .any(|node| node.key.as_deref() == Some("library-search") && node.focused)
+        );
+        cmd_key(&mut app, 'f');
+        assert!(
+            app.elements()
+                .iter()
+                .any(|node| node.key.as_deref() == Some("library-search") && node.focused)
+        );
+        app.key(KeyEvent {
+            key: Key::Text("a".into()),
+            mods: Mods::default(),
+        });
+        app.frame(1.0 / 60.0);
+        assert_eq!(app.state.query.text, "a");
+
+        cmd_key(&mut app, '2');
+        assert!(app.state.queue_open);
+        cmd_key(&mut app, 'f');
+        assert!(app.state.queue_open);
+        assert!(app.find("queue-page").is_some());
+
+        cmd_key(&mut app, '1');
+        click(&mut app, "title-Local drive-Example Movie (1976)");
+        assert!(app.state.project.is_some());
+        cmd_key(&mut app, 'f');
+        assert!(app.state.project.is_some());
+        assert!(
+            !app.elements()
+                .iter()
+                .any(|node| node.key.as_deref() == Some("library-search"))
+        );
+    }
+
+    #[test]
+    fn both_shelves_are_visible_and_project_sections_collapse_independently() {
         let mut app = demo(false);
         assert!(app.find("title-Local drive-Example Movie (1976)").is_some());
         assert!(app.find("title-Jellyfin-Example Movie (1976)").is_some());
-        assert!(app.find("raw").is_none());
-        assert!(app.find("compressed").is_none());
+        assert!(app.find("toggle-files-raw").is_none());
+        assert!(app.find("toggle-files-compressed").is_none());
         click(&mut app, "title-Jellyfin-Example Movie (1976)");
         let project = app.state.project.as_ref().unwrap();
         assert_eq!(project.side, Side::Remote);
-        assert_eq!(project.tree, Tree::Compressed);
-        click(&mut app, "raw");
-        assert_eq!(app.state.project.as_ref().unwrap().tree, Tree::Raw);
-        click(&mut app, "compressed");
-        assert_eq!(app.state.project.as_ref().unwrap().tree, Tree::Compressed);
+        assert!(project.raw_open && project.compressed_open);
+        assert!(app.find("file-search").is_none());
+        assert!(app.find("not-on-jellyfin").is_none());
+        click(&mut app, "toggle-files-raw");
+        let project = app.state.project.as_ref().unwrap();
+        assert!(!project.raw_open && project.compressed_open);
+        click(&mut app, "toggle-files-compressed");
+        let project = app.state.project.as_ref().unwrap();
+        assert!(!project.raw_open && !project.compressed_open);
+        click(&mut app, "toggle-files-raw");
+        let project = app.state.project.as_ref().unwrap();
+        assert!(project.raw_open && !project.compressed_open);
         click(&mut app, "back-library");
         assert!(app.state.project.is_none());
-        assert!(app.find("raw").is_none());
+        assert!(app.find("toggle-files-raw").is_none());
+        let indicator_x = |app: &Runtime<State>| {
+            app.elements()
+                .into_iter()
+                .find(|node| {
+                    node.key.as_deref() == Some("indicator") && node.path.contains("library-kind")
+                })
+                .unwrap()
+                .rect[0]
+        };
+        let movies_x = indicator_x(&app);
         click(&mut app, "tv");
         assert_eq!(app.state.kind, Kind::Tv);
         assert!(app.find("title-Local drive-Example Movie (1976)").is_none());
+        app.frame(0.05);
+        let sliding_x = indicator_x(&app);
+        app.settle_all();
+        app.frame(0.0);
+        assert!(movies_x < sliding_x && sliding_x < indicator_x(&app));
         click(&mut app, "movies");
         assert_eq!(app.state.kind, Kind::Movie);
         assert!(app.find("title-Local drive-Example Movie (1976)").is_some());
+        let local_heading_y = |app: &Runtime<State>| {
+            app.elements()
+                .into_iter()
+                .find(|node| node.text.as_deref() == Some("Local"))
+                .unwrap()
+                .rect[1]
+        };
+        let header_y = local_heading_y(&app);
+        click(&mut app, "local-only");
+        assert!(app.state.local_only);
+        assert!(app.find("title-Jellyfin-Example Movie (1976)").is_none());
+        assert_eq!(local_heading_y(&app), header_y);
+        app.state.missing.value = Some(
+            [(
+                "Example Movie (1976)".into(),
+                media_client::MissingCopies {
+                    raw: 1,
+                    compressed: 0,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        app.invalidate();
+        app.frame(1.0 / 60.0);
+        assert!(app.find("title-Local drive-Example Movie (1976)").is_some());
+        assert_eq!(local_heading_y(&app), header_y);
+        click(&mut app, "local-only");
+        assert!(!app.state.local_only);
+        assert!(app.find("title-Jellyfin-Example Movie (1976)").is_some());
     }
 
     #[test]
@@ -430,20 +655,35 @@ mod tests {
     fn file_info_opens_for_a_specific_copy_and_closes_to_the_project() {
         let mut state = State::new();
         state.fixture_project();
+        state.detail.value.as_mut().unwrap().files[0].source = Some(media_client::Source {
+            kind: "recorded".into(),
+            path: Some("raw/movie/Example Movie/Source.mkv".into()),
+            file_id: None,
+        });
         let env = Env {
             system_dark: true,
             scale: 1.0,
         };
         let mut app = Runtime::new(state, view::app, (1000.0, 760.0), env);
         app.frame(0.0);
+        let shows_source = |app: &Runtime<State>| {
+            app.elements().iter().any(|node| {
+                node.text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("Source.mkv"))
+            })
+        };
+        assert!(!shows_source(&app));
         let path = "compressed/movie/Example Movie/Example Movie - CRF 18.mp4";
         click(&mut app, "info-local");
         let info = app.state.active_inspection().unwrap();
         assert_eq!(info.side, Side::Local);
         assert_eq!(info.copy.revision, "demo");
+        assert!(shows_source(&app));
         click(&mut app, "info-remote");
         assert_eq!(app.state.inspections.len(), 2);
         assert_eq!(app.state.active_inspection().unwrap().side, Side::Remote);
+        assert!(shows_source(&app));
         app.settle_all();
         app.frame(0.0);
         click(&mut app, &format!("inspect-tab-Local-{path}"));

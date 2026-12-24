@@ -7,14 +7,17 @@ use media_client::{
     ArtworkSelection, ArtworkUpload, Client, FileCopy, GalleryImage, Inventory, Job, OmdbMatch,
     Result, Side, Submission, TitleFile, Tree, Url,
 };
-use rune::{El, Key, Pixels, ScrollSpec, TextEdit, col, el, row, text};
-use rune_kit_core::{Dialog, Kit};
+use rune::{
+    Chord, ChordKey, ChordMod, Color, El, Key, KeyEvent, Mods, Pixels, ScrollSpec, SurfaceFit,
+    TextEdit, Tx, col, el, row, text,
+};
+use rune_kit_core::{Badge, Dialog, Select, SelectAppearance, SelectState, Toast, ToastRegion};
 
 use super::{Load, State, Update};
 use crate::icons;
 use crate::library::{image, search_field};
 use crate::posters::load_image;
-use crate::view::{body, button, icon_button, icon_button_box, muted, size, theme};
+use crate::view::{body, button, glyph, icon_button_box, kit, muted, size, theme};
 
 #[derive(Default)]
 pub struct Actions {
@@ -23,6 +26,8 @@ pub struct Actions {
     transfer: Option<Transfer>,
     vmaf: Option<Vmaf>,
     artwork: Option<Artwork>,
+    artwork_provider: Option<bool>,
+    artwork_picker: SelectState,
     generation: u64,
     pub notices: Vec<Notice>,
     next_notice: u64,
@@ -51,7 +56,7 @@ pub(super) enum ActionUpdate {
     Search(u64, Result<Vec<OmdbMatch>>),
     ArtPreview(u64, String, Option<Pixels>),
     ArtThumbnail(u64, String, Option<Pixels>),
-    ArtStatus(u64, Result<ArtworkUpload>),
+    ArtStatus(u64, u64, Result<ArtworkUpload>),
     Reconciled(Vec<Job>),
     HistoryJob(u64, Result<Job>),
 }
@@ -59,7 +64,15 @@ pub(super) enum ActionUpdate {
 pub(super) enum Change {
     Tag(String, String),
     Queued(Option<&'static str>, Submission),
-    Artwork,
+    Artwork(ArtworkOutcome),
+}
+
+pub(super) enum ArtworkOutcome {
+    Saved(Option<String>),
+    ReplacePending(Option<String>, ArtworkUpload),
+    Synced(Option<String>),
+    UploadQueued(Option<String>, Submission),
+    UploadFailed(Option<String>, Option<ArtworkUpload>, String),
 }
 
 pub struct Notice {
@@ -105,11 +118,93 @@ struct Artwork {
     thumbnail_slots: Arc<tokio::sync::Semaphore>,
     current: Option<String>,
     status: Load<ArtworkUpload>,
+    status_generation: u64,
     replace: bool,
+    replace_prompt: bool,
 }
 
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+fn reset_artwork_after_save(artwork: &mut Option<Artwork>, path: Option<String>) {
+    if let Some(artwork) = artwork {
+        artwork.current = path;
+        artwork.selected = None;
+        artwork.status = Load::default();
+        artwork.status_generation += 1;
+        artwork.replace = false;
+        artwork.replace_prompt = false;
+    }
+}
+
+fn artwork_selected_valid(artwork: &Artwork) -> bool {
+    artwork
+        .selected
+        .as_ref()
+        .is_some_and(|selected| artwork.tmdb || selected == &artwork.imdb)
+}
+
+fn artwork_upload_status(artwork: &Artwork) -> Option<&ArtworkUpload> {
+    (!artwork.status.pending)
+        .then_some(artwork.status.value.as_ref())
+        .flatten()
+}
+
+fn artwork_ready_status(artwork: &Artwork) -> Option<&ArtworkUpload> {
+    artwork
+        .status
+        .error
+        .is_none()
+        .then(|| artwork_upload_status(artwork))
+        .flatten()
+}
+
+fn artwork_can_submit(artwork: &Artwork, allow_replace: bool) -> bool {
+    let Some(status) = artwork_upload_status(artwork) else {
+        return false;
+    };
+    !status.uploaded
+        && !status.fingerprint.is_empty()
+        && (!status.replace || allow_replace || artwork.replace)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArtworkPrimary {
+    None,
+    SaveAndUpload,
+    Replace,
+    Upload,
+    RetryCheck,
+}
+
+fn artwork_primary_kind(s: &State, artwork: &Artwork) -> ArtworkPrimary {
+    if s.actions.busy || artwork.status.pending {
+        return ArtworkPrimary::None;
+    }
+    let selected = artwork_selected_valid(artwork);
+    let status = artwork_ready_status(artwork);
+    if selected {
+        return if status.is_some_and(|status| status.replace && !status.uploaded) {
+            ArtworkPrimary::Replace
+        } else {
+            ArtworkPrimary::SaveAndUpload
+        };
+    }
+    if let Some(status) = artwork_upload_status(artwork) {
+        if status.uploaded || status.fingerprint.is_empty() {
+            return ArtworkPrimary::None;
+        }
+        return if status.replace {
+            ArtworkPrimary::Replace
+        } else {
+            ArtworkPrimary::Upload
+        };
+    }
+    if artwork.status.error.is_some() {
+        return ArtworkPrimary::RetryCheck;
+    }
+    ArtworkPrimary::None
 }
 
 pub fn transfer_side(state: &State, file: &TitleFile, inventory: &Inventory) -> Option<Side> {
@@ -247,6 +342,7 @@ impl State {
             self.actions.transfer = None;
             self.actions.vmaf = None;
             self.actions.artwork = None;
+            self.actions.artwork_picker = SelectState::default();
         }
     }
 
@@ -421,11 +517,13 @@ impl State {
             );
             return;
         };
+        let tmdb = self.actions.artwork_provider.unwrap_or(true);
+        self.actions.artwork_picker = SelectState::default();
         self.actions.artwork = Some(Artwork {
             folder: project.title.folder.clone(),
             imdb,
             art,
-            tmdb: true,
+            tmdb,
             query: TextEdit::new(project.title.name()),
             gallery: Load::default(),
             matches: Load::default(),
@@ -435,9 +533,11 @@ impl State {
             current: None,
             thumbnail_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             status: Load::default(),
+            status_generation: 0,
             replace: false,
+            replace_prompt: false,
         });
-        self.load_artwork_provider(true);
+        self.load_artwork_provider(tmdb);
     }
 
     fn load_artwork_provider(&mut self, tmdb: bool) {
@@ -445,11 +545,15 @@ impl State {
             return;
         };
         self.actions.generation += 1;
+        self.actions.artwork_provider = Some(tmdb);
         artwork.tmdb = tmdb;
         artwork.selected = None;
         artwork.images.clear();
         artwork.thumbnails.clear();
         artwork.status = Load::default();
+        artwork.status_generation += 1;
+        artwork.replace = false;
+        artwork.replace_prompt = false;
         let (generation, kind, art) = (self.actions.generation, self.kind, artwork.art);
         let imdb = artwork.imdb.clone();
         let query = artwork.query.text.trim().to_owned();
@@ -473,6 +577,7 @@ impl State {
                 ))
             });
         }
+        self.review_artwork_upload();
     }
 
     fn artwork_thumbnail(&mut self, path: String) {
@@ -489,7 +594,12 @@ impl State {
         self.spawn_request(move |client| async move {
             let _permit = slots.acquire_owned().await.ok();
             let url = client.gallery_image(art, &path);
-            let pixels = load_image(&client, vec![url], (132, 132), &cache).await;
+            let dims = if art == "poster" {
+                (240, 360)
+            } else {
+                (480, 270)
+            };
+            let pixels = load_image(&client, vec![url], dims, &cache).await;
             Update::Action(ActionUpdate::ArtThumbnail(generation, path, pixels))
         });
     }
@@ -500,6 +610,9 @@ impl State {
         };
         artwork.selected = Some(key.clone());
         artwork.status = Load::default();
+        artwork.status_generation += 1;
+        artwork.replace = false;
+        artwork.replace_prompt = false;
         if artwork.images.contains_key(&key) {
             return;
         }
@@ -518,15 +631,18 @@ impl State {
     }
 
     fn save_artwork(&mut self) {
+        if self.actions.busy {
+            return;
+        }
         let Some(artwork) = &self.actions.artwork else {
             return;
         };
+        if !artwork_selected_valid(artwork) {
+            return;
+        }
         let Some(selected) = artwork.selected.clone() else {
             return;
         };
-        if !artwork.tmdb && selected != artwork.imdb {
-            return;
-        }
         let (kind, imdb, art) = (self.kind, artwork.imdb.clone(), artwork.art);
         let path = artwork.tmdb.then_some(selected);
         let cache = self.image_cache.clone();
@@ -537,50 +653,196 @@ impl State {
             for url in client.saved_artwork_urls(&imdb, art, path.as_deref()) {
                 cache.invalidate(&url).await;
             }
-            Ok(Change::Artwork)
+            Ok(Change::Artwork(ArtworkOutcome::Saved(path)))
         });
     }
 
-    fn review_artwork_upload(&mut self) {
+    fn save_and_upload_artwork(&mut self) {
+        if self.actions.busy {
+            return;
+        }
+        let Some(artwork) = &self.actions.artwork else {
+            return;
+        };
+        if !artwork_selected_valid(artwork) {
+            return;
+        }
+        let Some(selected) = artwork.selected.clone() else {
+            return;
+        };
+        let (kind, imdb, art, folder) = (
+            self.kind,
+            artwork.imdb.clone(),
+            artwork.art,
+            artwork.folder.clone(),
+        );
+        let path = artwork.tmdb.then_some(selected);
+        let cache = self.image_cache.clone();
+        self.write_action(move |client| async move {
+            client
+                .save_artwork(kind, &imdb, art, path.as_deref())
+                .await?;
+            for url in client.saved_artwork_urls(&imdb, art, path.as_deref()) {
+                cache.invalidate(&url).await;
+            }
+            let status = match client.artwork_status(kind, &folder, art).await {
+                Ok(status) => status,
+                Err(error) => {
+                    return Ok(Change::Artwork(ArtworkOutcome::UploadFailed(
+                        path, None, error,
+                    )));
+                }
+            };
+            if status.uploaded {
+                return Ok(Change::Artwork(ArtworkOutcome::Synced(path)));
+            }
+            if status.replace {
+                return Ok(Change::Artwork(ArtworkOutcome::ReplacePending(
+                    path, status,
+                )));
+            }
+            if status.fingerprint.is_empty() {
+                return Ok(Change::Artwork(ArtworkOutcome::UploadFailed(
+                    path,
+                    None,
+                    "Could not prepare the Jellyfin upload.".into(),
+                )));
+            }
+            match client.upload_artwork(kind, &folder, art, &status).await {
+                Ok(submission) => Ok(Change::Artwork(ArtworkOutcome::UploadQueued(
+                    path, submission,
+                ))),
+                Err(error) => Ok(Change::Artwork(ArtworkOutcome::UploadFailed(
+                    path,
+                    Some(status),
+                    error,
+                ))),
+            }
+        });
+    }
+
+    pub fn review_artwork_upload(&mut self) {
         let Some(artwork) = &mut self.actions.artwork else {
             return;
         };
         let (generation, kind, art) = (self.actions.generation, self.kind, artwork.art);
         let folder = artwork.folder.clone();
+        artwork.status = Load::default();
         artwork.status.start();
+        artwork.status_generation += 1;
+        let status_generation = artwork.status_generation;
         artwork.replace = false;
-        self.spawn_request(move |client| async move {
+        artwork.replace_prompt = false;
+        let request = self.spawn_request(move |client| async move {
             Update::Action(ActionUpdate::ArtStatus(
                 generation,
+                status_generation,
                 client.artwork_status(kind, &folder, art).await,
             ))
         });
+        if request.is_none()
+            && let Some(artwork) = &mut self.actions.artwork
+        {
+            artwork.status.pending = false;
+        }
     }
 
-    fn submit_artwork(&mut self) {
+    fn prompt_replace_artwork(&mut self) {
         let Some(artwork) = &mut self.actions.artwork else {
             return;
         };
-        let can_upload = artwork.status.value.as_ref().is_some_and(|status| {
-            !artwork.status.pending
-                && artwork.status.error.is_none()
-                && !status.uploaded
-                && (!status.replace || artwork.replace)
-                && !status.fingerprint.is_empty()
-        });
-        if !can_upload || self.actions.busy {
+        if artwork_can_submit(artwork, true) {
+            artwork.replace_prompt = true;
+        }
+    }
+
+    pub fn dismiss_artwork_replace(&mut self) {
+        if let Some(artwork) = &mut self.actions.artwork {
+            artwork.replace_prompt = false;
+        }
+    }
+
+    fn confirm_replace_artwork(&mut self) {
+        let Some(artwork) = &mut self.actions.artwork else {
+            return;
+        };
+        artwork.replace_prompt = false;
+        if !artwork_can_submit(artwork, true) {
+            return;
+        }
+        artwork.replace = true;
+        self.submit_artwork();
+    }
+
+    fn submit_artwork(&mut self) {
+        if self.actions.busy {
+            return;
+        }
+        let Some(artwork) = &mut self.actions.artwork else {
+            return;
+        };
+        if !artwork_can_submit(artwork, false) {
             return;
         }
         let (kind, folder, art) = (self.kind, artwork.folder.clone(), artwork.art);
         let Some(status) = artwork.status.value.take() else {
             return;
         };
+        let current = artwork.current.clone();
         self.write_action(move |client| async move {
-            client
-                .upload_artwork(kind, &folder, art, &status)
-                .await
-                .map(|job| Change::Queued(Some("Artwork upload queued"), job))
+            match client.upload_artwork(kind, &folder, art, &status).await {
+                Ok(job) => Ok(Change::Artwork(ArtworkOutcome::UploadQueued(current, job))),
+                Err(error) => Ok(Change::Artwork(ArtworkOutcome::UploadFailed(
+                    current,
+                    Some(status),
+                    error,
+                ))),
+            }
         });
+    }
+
+    pub fn artwork_primary_action(&mut self) {
+        let Some(kind) = self
+            .actions
+            .artwork
+            .as_ref()
+            .map(|artwork| artwork_primary_kind(self, artwork))
+        else {
+            return;
+        };
+        match kind {
+            ArtworkPrimary::SaveAndUpload => self.save_and_upload_artwork(),
+            ArtworkPrimary::Replace => self.prompt_replace_artwork(),
+            ArtworkPrimary::Upload => self.submit_artwork(),
+            ArtworkPrimary::RetryCheck => self.review_artwork_upload(),
+            ArtworkPrimary::None => {}
+        }
+    }
+
+    fn move_artwork_selection(&mut self, delta: isize) {
+        let Some(artwork) = &self.actions.artwork else {
+            return;
+        };
+        if !artwork.tmdb || self.actions.busy || artwork.status.pending {
+            return;
+        }
+        let Some(images) = artwork.gallery.value.as_ref() else {
+            return;
+        };
+        if images.is_empty() {
+            return;
+        }
+        let current = artwork
+            .selected
+            .as_ref()
+            .and_then(|selected| images.iter().position(|image| &image.path == selected));
+        let next = match current {
+            Some(index) => (index as isize + delta).clamp(0, images.len() as isize - 1) as usize,
+            None if delta < 0 => images.len() - 1,
+            None => 0,
+        };
+        let path = images[next].path.clone();
+        self.artwork_preview(path, None);
     }
 
     pub fn observe_jobs(&mut self, jobs: &[Job]) {
@@ -710,17 +972,56 @@ impl State {
                             self.notify(message.into(), false, None);
                         }
                     }
-                    Ok(Change::Artwork) => {
-                        self.actions.generation += 1;
-                        if let Some(artwork) = &mut self.actions.artwork {
-                            artwork.current =
-                                artwork.tmdb.then(|| artwork.selected.clone()).flatten();
-                            artwork.selected = None;
-                            artwork.status = Load::default();
+                    Ok(Change::Artwork(outcome)) => match outcome {
+                        ArtworkOutcome::Saved(path) => {
+                            reset_artwork_after_save(&mut self.actions.artwork, path);
+                            self.actions.generation += 1;
+                            self.close_action_dialogs();
+                            self.refresh_saved_artwork();
+                            self.notify("Artwork saved".into(), false, None);
                         }
-                        self.refresh_saved_artwork();
-                        self.notify("Artwork saved".into(), false, None);
-                    }
+                        ArtworkOutcome::ReplacePending(path, status) => {
+                            if let Some(artwork) = &mut self.actions.artwork {
+                                artwork.current = path;
+                                artwork.status = Load::default();
+                                artwork.status.value = Some(status);
+                                artwork.status_generation += 1;
+                                artwork.replace = false;
+                                artwork.replace_prompt = true;
+                            }
+                            self.refresh_saved_artwork();
+                        }
+                        ArtworkOutcome::Synced(path) => {
+                            reset_artwork_after_save(&mut self.actions.artwork, path);
+                            self.actions.generation += 1;
+                            self.close_action_dialogs();
+                            self.refresh_saved_artwork();
+                            self.notify("Artwork saved · already on Jellyfin".into(), false, None);
+                        }
+                        ArtworkOutcome::UploadQueued(path, submission) => {
+                            reset_artwork_after_save(&mut self.actions.artwork, path);
+                            self.actions.tracked_jobs.extend(submission.job_ids);
+                            self.actions.generation += 1;
+                            self.close_action_dialogs();
+                            self.refresh_saved_artwork();
+                            self.invalidate_job_request();
+                            self.refresh_jobs();
+                            self.notify("Artwork upload queued".into(), false, None);
+                        }
+                        ArtworkOutcome::UploadFailed(path, status, error) => {
+                            if let Some(artwork) = &mut self.actions.artwork {
+                                artwork.current = path;
+                                artwork.selected = None;
+                                artwork.status = Load::default();
+                                artwork.status.value = status;
+                                artwork.status.error = Some(error);
+                                artwork.status_generation += 1;
+                                artwork.replace = false;
+                                artwork.replace_prompt = false;
+                            }
+                            self.refresh_saved_artwork();
+                        }
+                    },
                     Err(error) => {
                         // A failed review must never be reused to retry an uncertain write.
                         self.close_action_dialogs();
@@ -763,10 +1064,12 @@ impl State {
                     artwork.thumbnails.insert(key, pixels);
                 }
             }
-            ActionUpdate::ArtStatus(generation, result)
+            ActionUpdate::ArtStatus(generation, status_generation, result)
                 if generation == self.actions.generation =>
             {
-                if let Some(artwork) = &mut self.actions.artwork {
+                if let Some(artwork) = &mut self.actions.artwork
+                    && artwork.status_generation == status_generation
+                {
                     artwork.status.finish(result);
                 }
             }
@@ -869,6 +1172,9 @@ pub fn render_dialogs(s: &State, layer: &mut Vec<El>) {
     }
     if let Some(artwork) = &s.actions.artwork {
         artwork_dialog(s, artwork, layer);
+        if artwork.replace_prompt {
+            replace_artwork_dialog(artwork, layer);
+        }
     }
 }
 
@@ -1074,7 +1380,7 @@ fn transfer_dialog(s: &State, transfer: &Transfer, layer: &mut Vec<El>) {
         State::submit_transfer,
         enabled,
     )))
-    .build(&Kit::neutral(true), layer);
+    .build(kit(), layer);
 }
 
 fn vmaf_dialog(s: &State, test: &Vmaf, layer: &mut Vec<El>) {
@@ -1135,45 +1441,160 @@ fn vmaf_dialog(s: &State, test: &Vmaf, layer: &mut Vec<El>) {
             State::submit_vmaf,
             test.selected.is_some(),
         )))
-        .build(&Kit::neutral(true), layer);
+        .build(kit(), layer);
+}
+
+const SAVE_ARTWORK_SHORTCUT: Chord = Chord::new(ChordKey::Char('s')).with(ChordMod::Primary);
+const UPLOAD_ARTWORK_SHORTCUT: Chord = Chord::new(ChordKey::Enter).with(ChordMod::Primary);
+const FOCUS_ARTWORK_SEARCH_SHORTCUT: Chord =
+    Chord::new(ChordKey::Char('f')).with(ChordMod::Primary);
+const ARTWORK_POSTER_COLUMNS: usize = 4;
+const ARTWORK_THUMB_COLUMNS: usize = 2;
+
+fn omdb_poster_url(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host == "m.media-amazon.com" || host == "ia.media-imdb.com"))
+    .then_some(url)
+}
+
+fn artwork_thumbnail_image(pixels: Option<&Pixels>, label: &str, ratio: f32) -> El {
+    let panel = el()
+        .w_full()
+        .aspect_ratio(ratio)
+        .radius(6.0)
+        .fill(theme().bg);
+    if let Some(pixels) = pixels {
+        panel
+            .role("img")
+            .label(label.to_owned())
+            .pixels_fit(pixels, SurfaceFit::Fit)
+    } else {
+        panel.center().child(muted(label))
+    }
+}
+
+fn artwork_dialog_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if SAVE_ARTWORK_SHORTCUT.matches_tx(event, tx) {
+        s.save_artwork();
+        return true;
+    }
+    if UPLOAD_ARTWORK_SHORTCUT.matches_tx(event, tx) {
+        s.artwork_primary_action();
+        return true;
+    }
+    if FOCUS_ARTWORK_SEARCH_SHORTCUT.matches_tx(event, tx) {
+        if s.actions
+            .artwork
+            .as_ref()
+            .is_some_and(|artwork| !artwork.tmdb)
+        {
+            tx.focus("omdb-query", true);
+            return true;
+        }
+        return false;
+    }
+    if event.mods == Mods::NONE {
+        let navigation = s.actions.artwork.as_ref().and_then(|artwork| {
+            if !artwork.tmdb {
+                return None;
+            }
+            let columns = if artwork.art == "poster" {
+                ARTWORK_POSTER_COLUMNS
+            } else {
+                ARTWORK_THUMB_COLUMNS
+            } as isize;
+            match event.key {
+                Key::Left => Some(-1),
+                Key::Right => Some(1),
+                Key::Up => Some(-columns),
+                Key::Down => Some(columns),
+                _ => None,
+            }
+        });
+        if let Some(delta) = navigation {
+            s.move_artwork_selection(delta);
+            return true;
+        }
+    }
+    false
 }
 
 fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
     let blocked = s.actions.busy || artwork.status.pending;
-    let mut contents = col()
+    let title = if artwork.art == "poster" {
+        "Change poster"
+    } else {
+        "Change thumbnail"
+    };
+    let description = s
+        .project
+        .as_ref()
+        .map(|project| project.title.name().to_owned());
+    let provider_label = if artwork.tmdb { "TMDb" } else { "OMDb" };
+    let mut popup_layer = Vec::new();
+    let accent = kit().c.bg_accent;
+
+    let provider = Select::new("artwork-provider", &["TMDb", "OMDb"])
+        .label("Artwork provider")
+        .current(Some(provider_label))
+        .appearance(SelectAppearance::Field)
+        .width(180.0)
+        .disabled(blocked)
+        .open_state(&s.actions.artwork_picker, |s: &mut State| {
+            &mut s.actions.artwork_picker
+        })
+        .on_choose(|s: &mut State, value: &str, _: &mut Tx| {
+            let tmdb = value == "TMDb";
+            if s.actions
+                .artwork
+                .as_ref()
+                .is_some_and(|artwork| artwork.tmdb != tmdb)
+            {
+                s.load_artwork_provider(tmdb);
+            }
+        })
+        .build(kit(), &mut popup_layer);
+
+    let mut controls = row()
+        .key("artwork-controls")
         .w_full()
-        .gap(8.0)
-        .child(
-            row()
-                .gap(6.0)
-                .children(
-                    [("Poster", "poster"), ("Thumbnail", "thumb")].map(|(label, art)| {
-                        button(format!("art-{art}"), label, artwork.art == art, move |s| {
-                            s.open_artwork(art)
-                        })
-                        .disabled(blocked)
-                    }),
-                ),
-        )
-        .child(
-            row()
-                .gap(6.0)
-                .children([("TMDb", true), ("OMDb", false)].map(|(label, tmdb)| {
-                    button(
-                        format!("art-{label}"),
-                        label,
-                        artwork.tmdb == tmdb,
-                        move |s| s.load_artwork_provider(tmdb),
-                    )
-                    .disabled(blocked)
-                })),
-        );
+        .gap(10.0)
+        .items_center()
+        .child(muted("Provider"))
+        .child(provider);
+    if artwork.tmdb {
+        controls = controls.child(el().grow(1.0));
+    } else {
+        controls = controls
+            .child(
+                search_field(
+                    "omdb-query",
+                    "Title or IMDb ID",
+                    &artwork.query,
+                    |s: &mut State| &mut s.actions.artwork.as_mut().expect("artwork dialog").query,
+                )
+                .grow(1.0)
+                .min_w(0.0)
+                .disabled(blocked),
+            )
+            .child(
+                button("omdb-search", "Search", false, |s| {
+                    s.load_artwork_provider(false)
+                })
+                .disabled(blocked),
+            );
+    }
+
     let mut candidates = col()
         .key("artwork-candidates")
-        .w(310.0)
-        .gap(5.0)
-        .h(190.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(448.0)
         .min_h(0.0)
+        .gap(8.0)
         .scroll(ScrollSpec::default());
     if artwork.tmdb {
         if let Some(status) = crate::view::load_status(&artwork.gallery, "TMDb gallery") {
@@ -1183,42 +1604,69 @@ fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
             if images.is_empty() {
                 candidates = candidates.child(muted("No images available.").key("artwork-empty"));
             }
-            candidates = candidates.children(images.chunks(3).map(|images| {
-                row()
+            let columns = if artwork.art == "poster" {
+                ARTWORK_POSTER_COLUMNS
+            } else {
+                ARTWORK_THUMB_COLUMNS
+            };
+            let ratio = if artwork.art == "poster" {
+                2.0 / 3.0
+            } else {
+                16.0 / 9.0
+            };
+            candidates = candidates.children(images.chunks(columns).map(|images| {
+                let mut gallery_row = row()
                     .key(format!("gallery-row-{}", images[0].path))
-                    .gap(5.0)
-                    .children(images.iter().map(|candidate| {
-                        let path = candidate.path.clone();
-                        let selected = artwork.selected.as_ref() == Some(&path);
-                        let current = artwork.current.as_ref() == Some(&path);
-                        let thumb = artwork.thumbnails.get(&path).and_then(Option::as_ref);
-                        let thumb_path = path.clone();
-                        let dimensions = format!("{} × {}", candidate.width, candidate.height);
+                    .w_full()
+                    .gap(8.0)
+                    .items_start();
+                for candidate in images {
+                    let path = candidate.path.clone();
+                    let selected = artwork.selected.as_ref() == Some(&path);
+                    let current = artwork.current.as_ref() == Some(&path);
+                    let thumb = artwork.thumbnails.get(&path).and_then(Option::as_ref);
+                    let thumb_path = path.clone();
+                    let dimensions = format!("{} × {}", candidate.width, candidate.height);
+                    let mut meta = row()
+                        .w_full()
+                        .gap(4.0)
+                        .items_center()
+                        .child(muted(dimensions.clone()).grow(1.0).min_w(0.0));
+                    if selected {
+                        meta = meta.child(
+                            Badge::new("Selected")
+                                .icon(&icons::CHECK)
+                                .fill(accent)
+                                .color(Color::WHITE)
+                                .border_color(Color::TRANSPARENT)
+                                .build(kit()),
+                        );
+                    } else if current {
+                        meta = meta.child(Badge::new("Current").build(kit()));
+                    }
+                    gallery_row = gallery_row.child(
                         crate::view::interactive(
                             col()
-                                .w(96.0)
-                                .padding(4.0)
-                                .gap(3.0)
-                                .radius(5.0)
                                 .key(format!("tmdb-{path}"))
                                 .role("button")
-                                .focusable(true)
                                 .label(format!(
                                     "TMDb artwork {dimensions}{}",
                                     if current { ", current" } else { "" }
                                 ))
+                                .focusable(true)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .padding(5.0)
+                                .gap(5.0)
+                                .radius(8.0)
+                                .border(2.0, if selected { accent } else { Color::TRANSPARENT })
                                 .fill(if selected {
-                                    rune::tok::accent(0, true).alpha(0.27)
+                                    accent.alpha(0.12)
                                 } else {
                                     theme().control_track
                                 })
-                                .child(image(
-                                    thumb,
-                                    (88.0, if artwork.art == "poster" { 117.0 } else { 54.0 }),
-                                    "TMDb",
-                                ))
-                                .child(muted(dimensions))
-                                .children(current.then(|| muted("Current").key("current-artwork"))),
+                                .child(artwork_thumbnail_image(thumb, "TMDb", ratio))
+                                .child(meta),
                         )
                         .on_press(move |s: &mut State| s.artwork_preview(path.clone(), None))
                         .on_visible(move |s: &mut State, visible, tx| {
@@ -1233,36 +1681,18 @@ fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
                                 tx.live_only();
                             }
                         })
-                        .disabled(blocked)
-                    }))
+                        .disabled(blocked),
+                    );
+                }
+                for _ in images.len()..columns {
+                    gallery_row = gallery_row.child(el().grow(1.0).min_w(0.0));
+                }
+                gallery_row
             }));
         }
     } else {
-        contents = contents.child(
-            row()
-                .key("omdb-search-controls")
-                .gap(8.0)
-                .child(
-                    search_field(
-                        "omdb-query",
-                        "Title or IMDb ID",
-                        &artwork.query,
-                        |s: &mut State| {
-                            &mut s.actions.artwork.as_mut().expect("artwork dialog").query
-                        },
-                    )
-                    .grow(1.0)
-                    .disabled(blocked),
-                )
-                .child(
-                    button("omdb-search", "Search", false, |s| {
-                        s.load_artwork_provider(false)
-                    })
-                    .disabled(blocked),
-                ),
-        );
         if artwork.art == "thumb" {
-            contents = contents.child(
+            candidates = candidates.child(
                 muted("OMDb posters are cropped to fill the thumbnail.").key("omdb-thumbnail-note"),
             );
         }
@@ -1275,32 +1705,59 @@ fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
             }
             candidates = candidates.children(matches.iter().map(|entry| {
                 let id = entry.imdb.clone();
-                let url = Url::parse(&entry.poster).ok().filter(|url| {
-                    url.scheme() == "https"
-                        && url.host_str().is_some_and(|host| {
-                            host == "m.media-amazon.com" || host == "ia.media-imdb.com"
-                        })
-                });
+                let url = omdb_poster_url(&entry.poster);
                 let available = url.is_some();
-                button(
-                    format!("omdb-{id}"),
-                    format!(
-                        "{} ({}){}",
-                        entry.title,
-                        entry.year,
-                        if entry.imdb == artwork.imdb {
-                            " · This title"
+                let selected = artwork.selected.as_ref() == Some(&id);
+                let is_current = entry.imdb == artwork.imdb;
+                let meta = col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(body(format!("{} ({})", entry.title, entry.year)))
+                    .child(muted(if is_current {
+                        "This title".into()
+                    } else {
+                        entry.imdb.clone()
+                    }));
+                let mut contents = row().gap(8.0).items_center().child(meta);
+                if selected {
+                    contents = contents.child(
+                        Badge::new("Selected")
+                            .icon(&icons::CHECK)
+                            .fill(accent)
+                            .color(Color::WHITE)
+                            .border_color(Color::TRANSPARENT)
+                            .build(kit()),
+                    );
+                } else if is_current {
+                    contents = contents.child(Badge::new("Current").build(kit()));
+                }
+                if !available {
+                    contents = contents.child(muted("No poster"));
+                }
+                crate::view::interactive(
+                    row()
+                        .key(format!("omdb-{id}"))
+                        .role("button")
+                        .label(format!("OMDb {} ({})", entry.title, entry.year))
+                        .focusable(true)
+                        .w_full()
+                        .padding(10.0)
+                        .radius(8.0)
+                        .border(2.0, if selected { accent } else { Color::TRANSPARENT })
+                        .fill(if selected {
+                            accent.alpha(0.12)
                         } else {
-                            ""
-                        }
-                    ),
-                    artwork.selected.as_ref() == Some(&id),
-                    move |s| s.artwork_preview(id.clone(), url.clone()),
+                            theme().control_track
+                        })
+                        .child(contents),
                 )
+                .on_press(move |s: &mut State| s.artwork_preview(id.clone(), url.clone()))
                 .disabled(blocked || !available)
             }));
         }
     }
+
     let preview = artwork
         .selected
         .as_ref()
@@ -1318,167 +1775,729 @@ fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
             }
         });
     let dims = if artwork.art == "poster" {
-        (126.0, 189.0)
+        (250.0, 375.0)
     } else {
-        (310.0, 175.0)
+        (320.0, 180.0)
     };
     let caption = match &artwork.selected {
         Some(key) if !artwork.images.contains_key(key) => "Loading preview…",
         Some(_) if preview.is_none() => "Preview unavailable",
-        Some(_) => "Preview",
+        Some(_) => "Selected preview",
         None if preview.is_some() => "Current artwork",
         None => "Select an image to preview",
     };
-    contents = contents.child(
-        row()
-            .key("artwork-browser")
-            .gap(12.0)
-            .child(candidates)
-            .child(
-                col()
-                    .gap(4.0)
-                    .child(image(preview, dims, caption))
-                    .child(muted(caption)),
-            ),
-    );
-    if let Some(status) = &artwork.status.value {
-        contents = contents.child(
-            muted(if status.uploaded {
-                "Already on Jellyfin".to_owned()
+    let detail = match &artwork.selected {
+        Some(selected) if artwork.tmdb => artwork
+            .gallery
+            .value
+            .as_ref()
+            .and_then(|images| images.iter().find(|image| &image.path == selected))
+            .map(|image| format!("{} × {} · TMDb", image.width, image.height)),
+        Some(_) => Some("OMDb".into()),
+        None => Some(format!(
+            "{} · {}",
+            if artwork.art == "poster" {
+                "Poster"
             } else {
-                format!("Jellyfin: {}", status.destination)
-            })
-            .key("artwork-upload-status"),
-        );
-        if status.replace && !status.uploaded {
-            contents = contents.child(
-                button(
-                    "art-replace",
-                    "Replace existing artwork",
-                    artwork.replace,
-                    |s| {
-                        if let Some(artwork) = &mut s.actions.artwork {
-                            artwork.replace = !artwork.replace;
-                        }
-                    },
-                )
-                .disabled(blocked),
-            );
+                "Thumbnail"
+            },
+            provider_label
+        )),
+    };
+    let preview_col = col()
+        .key("artwork-preview")
+        .w(dims.0 + 12.0)
+        .shrink_by(0.0)
+        .gap(8.0)
+        .child(
+            el().padding(6.0)
+                .radius(10.0)
+                .fill(theme().control_track)
+                .border(1.0, kit().c.border_base)
+                .child(image(preview, dims, caption)),
+        )
+        .child(muted(caption))
+        .children(detail.map(muted));
+
+    let browser = row()
+        .key("artwork-browser")
+        .w_full()
+        .min_h(0.0)
+        .gap(20.0)
+        .items_start()
+        .child(candidates)
+        .child(preview_col);
+    let body = col()
+        .key("artwork-body")
+        .w_full()
+        .min_h(0.0)
+        .gap(12.0)
+        .child(controls)
+        .child(browser);
+
+    let primary_kind = artwork_primary_kind(s, artwork);
+    let primary_label = if s.actions.busy {
+        "Uploading…"
+    } else if artwork.status.pending {
+        "Checking Jellyfin…"
+    } else {
+        match primary_kind {
+            ArtworkPrimary::Replace => "Replace on Jellyfin",
+            ArtworkPrimary::Upload if artwork.status.error.is_some() => "Retry upload",
+            ArtworkPrimary::SaveAndUpload | ArtworkPrimary::Upload => "Upload to Jellyfin",
+            ArtworkPrimary::RetryCheck => "Retry Jellyfin check",
+            ArtworkPrimary::None => {
+                if artwork_ready_status(artwork).is_some_and(|status| status.uploaded) {
+                    "Already on Jellyfin"
+                } else {
+                    "Upload to Jellyfin"
+                }
+            }
         }
-    }
+    };
+    let primary_key = if primary_kind == ArtworkPrimary::Replace {
+        "art-replace"
+    } else {
+        "art-upload"
+    };
+    let mut info = col()
+        .key("artwork-footer-info")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0);
     if let Some(error) = &artwork.status.error {
-        contents = contents.child(
-            text(error)
+        info = info.child(
+            text(error.clone())
                 .key("artwork-upload-error")
-                .color(theme().text)
+                .color(kit().c.danger.fg)
                 .wrap(),
         );
+    } else if artwork.status.pending {
+        info = info.child(muted("Checking Jellyfin…").key("artwork-upload-status"));
+    } else if let Some(status) = artwork_ready_status(artwork) {
+        if status.uploaded {
+            info = info.child(muted("Already on Jellyfin").key("artwork-upload-status"));
+        } else {
+            if !status.destination.is_empty() {
+                info = info.child(
+                    muted(format!("Jellyfin: {}", status.destination)).key("artwork-upload-status"),
+                );
+            }
+            if status.replace {
+                info = info.child(
+                    muted("Replaces the existing artwork on Jellyfin.")
+                        .key("artwork-replace-warning"),
+                );
+            }
+        }
+    } else if artwork_selected_valid(artwork) {
+        info = info.child(
+            muted(format!(
+                "Saves locally, then uploads the selected image to Jellyfin · {provider_label}"
+            ))
+            .key("artwork-upload-hint"),
+        );
     }
-    let can_apply = artwork
-        .selected
-        .as_ref()
-        .is_some_and(|selected| artwork.tmdb || selected == &artwork.imdb);
-    let can_upload = artwork.status.value.as_ref().is_some_and(|status| {
-        !status.uploaded && (!status.replace || artwork.replace) && !status.fingerprint.is_empty()
-    }) && artwork.status.error.is_none();
-    Dialog::new("artwork-dialog", "Artwork")
-        .open(true)
-        .width(690.0)
-        .fit()
-        .close_button(false)
-        .on_close(State::close_action_dialogs)
+    if s.actions.busy {
+        info = info.child(muted("Working on Jellyfin upload…").key("artwork-working"));
+    }
+    let footer = row()
+        .key("artwork-actions")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(info)
         .child(
-            contents.child(
-                row()
-                    .key("artwork-actions")
-                    .gap(8.0)
-                    .child(
-                        button(
-                            "art-review-upload",
-                            "Review Jellyfin upload",
-                            false,
-                            State::review_artwork_upload,
-                        )
-                        .disabled(blocked),
-                    )
-                    .child(
-                        button("art-upload", "Upload", true, State::submit_artwork)
-                            .disabled(blocked || !can_upload),
-                    )
-                    .child(el().grow(1.0))
-                    .child(
-                        button("art-close", "Done", false, State::close_action_dialogs)
-                            .disabled(s.actions.busy),
-                    )
-                    .child(
-                        button("art-apply", "Apply", true, State::save_artwork)
-                            .disabled(blocked || !can_apply),
-                    ),
-            ),
+            button("art-apply", "Save locally", false, State::save_artwork)
+                .disabled(blocked || !artwork_selected_valid(artwork)),
         )
-        .build(&Kit::neutral(true), layer);
+        .child(
+            button(
+                primary_key,
+                primary_label,
+                true,
+                State::artwork_primary_action,
+            )
+            .disabled(primary_kind == ArtworkPrimary::None),
+        );
+
+    let mut dialog = Dialog::new("artwork-dialog", title)
+        .open(true)
+        .width(960.0)
+        .height(700.0)
+        .body_padded(true)
+        .body_scrollable(true)
+        .close_disabled(s.actions.busy)
+        .on_close(State::close_action_dialogs)
+        .on_key(artwork_dialog_key)
+        .footer(footer);
+    if let Some(description) = description {
+        dialog = dialog.description(description);
+    }
+    dialog.child(body).build(kit(), layer);
+    layer.extend(popup_layer);
 }
 
-pub fn notifications(s: &State) -> Option<El> {
+fn replace_artwork_dialog(artwork: &Artwork, layer: &mut Vec<El>) {
+    let Some(status) = artwork_upload_status(artwork) else {
+        return;
+    };
+    let art = if artwork.art == "poster" {
+        "poster"
+    } else {
+        "thumbnail"
+    };
+    let destination = if status.destination.is_empty() {
+        "the existing artwork".to_owned()
+    } else {
+        status.destination.clone()
+    };
+    Dialog::alert("replace-artwork-dialog", "Replace artwork on Jellyfin?")
+        .open(true)
+        .fit()
+        .close_button(false)
+        .focus_return("art-replace")
+        .on_close(State::dismiss_artwork_replace)
+        .child(
+            col()
+                .key("artwork-replace-body")
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "Jellyfin already has a {art} for this title. Continuing will replace:"
+                    ))
+                    .font(rune::tok::type_::BODY)
+                    .color(theme().text)
+                    .wrap(),
+                )
+                .child(
+                    text(destination)
+                        .key("artwork-replace-destination")
+                        .font(rune::tok::type_::BODY)
+                        .color(theme().text_secondary)
+                        .wrap(),
+                ),
+        )
+        .footer(
+            row()
+                .key("artwork-replace-actions")
+                .gap(8.0)
+                .child(button(
+                    "artwork-replace-cancel",
+                    "Cancel",
+                    false,
+                    State::dismiss_artwork_replace,
+                ))
+                .child(button(
+                    "artwork-replace-confirm",
+                    "Replace artwork",
+                    true,
+                    State::confirm_replace_artwork,
+                )),
+        )
+        .build(kit(), layer);
+}
+
+pub fn notifications(s: &State, bottom_inset: f32) -> Option<El> {
     if s.actions.notices.is_empty() {
         return None;
     }
-    Some(
-        col()
-            .key("notifications")
-            .w_full()
-            .max_h(120.0)
-            .shrink_by(0.0)
-            .gap(5.0)
-            .scroll(ScrollSpec::default())
-            .children(s.actions.notices.iter().rev().map(|notice| {
-                let id = notice.id;
-                let accent = if notice.error {
-                    rune::Color::srgb(0xd15c61)
-                } else if notice.job.is_some() {
-                    rune::Color::srgb(0x5bab76)
-                } else {
-                    rune::tok::accent(0, true)
-                };
-                let mut line = row()
-                    .key(format!("notice-{id}"))
-                    .items_center()
-                    .gap(6.0)
-                    .padding(8.0)
-                    .radius(8.0)
-                    .fill(accent.alpha(0.13))
-                    .border(1.0, accent.alpha(0.7))
-                    .child(
-                        text(&notice.message)
-                            .color(theme().text)
-                            .wrap()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    );
-                if let Some(job) = notice.job {
-                    line = line.child(button(
-                        format!("notice-job-{id}"),
-                        "View",
-                        false,
-                        move |s| s.show_history_job(job),
-                    ));
-                }
-                line.child(icon_button(
-                    format!("notice-close-{id}"),
-                    "Dismiss notice",
-                    &icons::CLOSE,
-                    move |s| {
-                        s.actions.notices.retain(|notice| notice.id != id);
-                    },
-                ))
-            })),
-    )
+    let k = kit();
+    let mut region = ToastRegion::new().pin(None, None, Some(20.0), Some(bottom_inset));
+    for notice in s.actions.notices.iter().rev().take(3) {
+        let id = notice.id;
+        let (icon, ink) = if notice.error {
+            (&icons::CLOSE, k.c.danger.fg)
+        } else if notice.job.is_some() {
+            (&icons::ACTIVITY, k.c.success.fg)
+        } else {
+            (&icons::QUEUE, k.c.info.fg)
+        };
+        let mut toast = Toast::new(format!("notice-{id}"), &notice.message)
+            .width(360.0)
+            .wrap_title(true)
+            .lead(glyph(icon, 16.0, ink))
+            .on_close(move |s: &mut State| s.actions.notices.retain(|notice| notice.id != id));
+        if let Some(job) = notice.job {
+            toast = toast.action(k, "View job", false, move |s: &mut State, _| {
+                s.actions.notices.retain(|notice| notice.id != id);
+                s.show_history_job(job);
+            });
+        }
+        region = region.toast(toast.build(k));
+    }
+    Some(region.build(k))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn job_toast_opens_history_and_dismisses_itself() {
+        let mut state = State::new();
+        state.fixture(false);
+        state.notify("Completed encode · Example Movie".into(), false, Some(217));
+        let mut app = Runtime::new(state, crate::view::app, (960.0, 700.0), Env::new(true, 1.0));
+        app.frame(0.0);
+        app.settle_all();
+        app.frame(0.0);
+        let action = app
+            .elements()
+            .into_iter()
+            .find(|node| {
+                node.path.contains("notice-1") && node.label.as_deref() == Some("View job")
+            })
+            .expect("native toast action");
+        let [x, y, w, h] = action.rect;
+        app.pointer_down(x + w / 2.0, y + h / 2.0);
+        app.pointer_up(x + w / 2.0, y + h / 2.0);
+        app.frame(1.0 / 60.0);
+        assert!(app.state.queue_open && app.state.history_open);
+        assert_eq!(app.state.actions.history_target, Some(217));
+        assert!(app.state.actions.notices.is_empty());
+    }
+
+    fn artwork_app(size: (f32, f32)) -> Runtime<State> {
+        let mut state = State::new();
+        state.fixture_project();
+        state.project.as_mut().unwrap().title.folder = "Example [imdbid-tt1234567]".into();
+        state.open_artwork("poster");
+        let mut app = Runtime::new(state, crate::view::app, size, Env::new(true, 1.0));
+        app.frame(0.0);
+        let gallery = &mut app.state.actions.artwork.as_mut().unwrap().gallery;
+        gallery.finish(Ok((0..9)
+            .map(|index| GalleryImage {
+                path: format!("/art-{index}.jpg"),
+                width: 600,
+                height: 900,
+            })
+            .collect()));
+        app.state
+            .actions
+            .artwork
+            .as_mut()
+            .unwrap()
+            .status
+            .finish(Ok(ArtworkUpload {
+                uploaded: false,
+                destination: "poster.jpg".into(),
+                fingerprint: "demo".into(),
+                replace: false,
+            }));
+        app.invalidate();
+        app.frame(1.0 / 60.0);
+        app.settle_all();
+        app.frame(0.0);
+        app
+    }
+
+    fn click_rect(app: &mut Runtime<State>, rect: [f32; 4]) {
+        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        app.pointer_down(x, y);
+        app.pointer_up(x, y);
+        app.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn artwork_dialog_has_roomy_layout_dropdown_and_keyboard_navigation() {
+        let mut app = artwork_app((960.0, 700.0));
+        for old in [
+            "art-poster",
+            "art-thumb",
+            "art-TMDb",
+            "art-OMDb",
+            "art-review-upload",
+            "art-close",
+        ] {
+            assert!(app.find(old).is_none(), "{old} should be removed");
+        }
+        assert!(app.find("art-apply").is_some());
+        assert!(app.find("art-upload").is_some());
+        let dialog = app
+            .elements()
+            .into_iter()
+            .find(|node| node.key.as_deref() == Some("artwork-dialog-dialog"))
+            .unwrap()
+            .rect;
+        assert!(dialog[2] >= 900.0 && dialog[3] >= 650.0, "{dialog:?}");
+        let body = app
+            .elements()
+            .into_iter()
+            .find(|node| node.key.as_deref() == Some("artwork-body"))
+            .unwrap()
+            .rect;
+        assert!(body[0] >= dialog[0] + 12.0, "{body:?} in {dialog:?}");
+        assert!(body[0] + body[2] <= dialog[0] + dialog[2] - 12.0);
+        let candidates = app
+            .elements()
+            .into_iter()
+            .find(|node| node.key.as_deref() == Some("artwork-candidates"))
+            .unwrap()
+            .rect;
+        let browser = app
+            .elements()
+            .into_iter()
+            .find(|node| node.key.as_deref() == Some("artwork-browser"))
+            .unwrap()
+            .rect;
+        assert!(
+            candidates[3] <= browser[3] + 0.5,
+            "{candidates:?} {browser:?}"
+        );
+        let preview = app
+            .elements()
+            .into_iter()
+            .find(|node| node.key.as_deref() == Some("artwork-preview"))
+            .unwrap()
+            .rect;
+        assert!(preview[1] + preview[3] <= browser[1] + browser[3] + 0.5);
+
+        for key in [Key::Right, Key::Right, Key::Down, Key::Left, Key::Up] {
+            app.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            app.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            app.state
+                .actions
+                .artwork
+                .as_ref()
+                .unwrap()
+                .selected
+                .as_deref(),
+            Some("/art-0.jpg")
+        );
+        app.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        app.frame(1.0 / 60.0);
+        assert_eq!(
+            app.state
+                .actions
+                .artwork
+                .as_ref()
+                .unwrap()
+                .selected
+                .as_deref(),
+            Some("/art-1.jpg")
+        );
+        assert!(app.elements().iter().any(|node| {
+            node.label.as_deref() == Some("Selected") || node.text.as_deref() == Some("Selected")
+        }));
+
+        let trigger = app.find("artwork-provider-trigger").unwrap();
+        click_rect(&mut app, [trigger.0, trigger.1, 0.0, 0.0]);
+        assert!(app.find("artwork-provider-content").is_some());
+        let omdb = app
+            .elements()
+            .into_iter()
+            .find(|node| {
+                node.key.as_deref() == Some("option1") && node.path.contains("artwork-provider")
+            })
+            .unwrap()
+            .rect;
+        click_rect(&mut app, omdb);
+        app.frame(1.0 / 60.0);
+        assert!(!app.state.actions.artwork.as_ref().unwrap().tmdb);
+        assert!(app.find("artwork-provider-content").is_none());
+        assert!(app.find("omdb-query").is_some());
+
+        app.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        app.frame(1.0 / 60.0);
+        assert!(
+            app.elements()
+                .iter()
+                .any(|node| node.key.as_deref() == Some("omdb-query") && node.focused)
+        );
+
+        let trigger = app.find("artwork-provider-trigger").unwrap();
+        click_rect(&mut app, [trigger.0, trigger.1, 0.0, 0.0]);
+        let tmdb = app
+            .elements()
+            .into_iter()
+            .find(|node| {
+                node.key.as_deref() == Some("option0") && node.path.contains("artwork-provider")
+            })
+            .unwrap()
+            .rect;
+        click_rect(&mut app, tmdb);
+        assert!(app.state.actions.artwork.as_ref().unwrap().tmdb);
+        assert!(app.find("omdb-query").is_none());
+    }
+
+    #[test]
+    fn artwork_upload_saves_checks_and_queues_in_one_action() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        state.project.as_mut().unwrap().title.folder = "Example [imdbid-tt1234567]".into();
+        state.open_artwork("poster");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let addr = listener.local_addr().unwrap();
+        state.client = Some(Client::new(&format!("http://{addr}")).unwrap());
+        state.runtime = Some(runtime);
+        state.waker = Some(std::sync::Arc::new(|| {}));
+        {
+            let artwork = state.actions.artwork.as_mut().unwrap();
+            artwork.selected = Some("/art-0.jpg".into());
+            artwork.status = Load::default();
+        }
+        state.save_and_upload_artwork();
+        assert!(state.actions.busy);
+
+        let requests = [
+            ("POST /api/v1/tmdb/gallery", "204 No Content", ""),
+            (
+                "GET /api/v1/library/poster-status",
+                "200 OK",
+                r#"{"Uploaded":false,"Destination":"poster.jpg","Fingerprint":"demo","Replace":false}"#,
+            ),
+            (
+                "POST /api/v1/library/poster-upload",
+                "200 OK",
+                r#"{"jobIds":[999]}"#,
+            ),
+        ];
+        state.runtime.as_ref().unwrap().block_on(async move {
+            tokio::time::timeout(Duration::from_secs(5), async move {
+                for (index, (route, status, body)) in requests.into_iter().enumerate() {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut request_line = String::new();
+                    reader.read_line(&mut request_line).await.unwrap();
+                    assert!(
+                        request_line.starts_with(route),
+                        "{request_line:?} should start with {route}"
+                    );
+                    let mut length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).await.unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut request_body = vec![0; length];
+                    if length > 0 {
+                        reader.read_exact(&mut request_body).await.unwrap();
+                    }
+                    if index == 0 {
+                        assert!(String::from_utf8_lossy(&request_body).contains("/art-0.jpg"));
+                    }
+                    if index == 2 {
+                        let request_body = String::from_utf8(request_body).unwrap();
+                        assert!(request_body.contains(r#""fingerprint":"demo""#));
+                        assert!(request_body.contains(r#""replace":false"#));
+                    }
+                    let response = if body.is_empty() {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    reader
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        });
+        state.client = None;
+        let mut tx = Tx::default();
+        for _ in 0..50 {
+            state.poll(0.0, &mut tx);
+            if !state.actions.busy {
+                break;
+            }
+            state.runtime.as_ref().unwrap().block_on(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+        }
+        assert!(!state.actions.busy);
+        assert!(state.actions.artwork.is_none());
+        assert!(state.actions.tracked_jobs.contains(&999));
+        assert!(
+            state
+                .actions
+                .notices
+                .iter()
+                .any(|notice| notice.message == "Artwork upload queued")
+        );
+    }
+
+    #[test]
+    fn artwork_replace_confirmation_queues_the_replacement() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        state.project.as_mut().unwrap().title.folder = "Example [imdbid-tt1234567]".into();
+        state.open_artwork("poster");
+        state.apply_action_update(ActionUpdate::Saved(Ok(Change::Artwork(
+            ArtworkOutcome::ReplacePending(
+                Some("/art-0.jpg".into()),
+                ArtworkUpload {
+                    uploaded: false,
+                    destination: "poster.jpg".into(),
+                    fingerprint: "demo".into(),
+                    replace: true,
+                },
+            ),
+        ))));
+        assert!(state.actions.artwork.as_ref().unwrap().replace_prompt);
+        assert!(!state.actions.artwork.as_ref().unwrap().replace);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let addr = listener.local_addr().unwrap();
+        state.client = Some(Client::new(&format!("http://{addr}")).unwrap());
+        state.runtime = Some(runtime);
+        state.waker = Some(std::sync::Arc::new(|| {}));
+        state.confirm_replace_artwork();
+        assert!(!state.actions.artwork.as_ref().unwrap().replace_prompt);
+        assert!(state.actions.artwork.as_ref().unwrap().replace);
+        assert!(state.actions.busy);
+
+        state.runtime.as_ref().unwrap().block_on(async move {
+            tokio::time::timeout(Duration::from_secs(5), async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                assert!(
+                    request_line.starts_with("POST /api/v1/library/poster-upload"),
+                    "{request_line:?}"
+                );
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut request_body = vec![0; length];
+                reader.read_exact(&mut request_body).await.unwrap();
+                let request_body = String::from_utf8(request_body).unwrap();
+                assert!(request_body.contains(r#""replace":true"#), "{request_body}");
+                assert!(request_body.contains(r#""fingerprint":"demo""#));
+                let body = r#"{"jobIds":[1001]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        });
+        state.client = None;
+        let mut tx = Tx::default();
+        for _ in 0..50 {
+            state.poll(0.0, &mut tx);
+            if !state.actions.busy {
+                break;
+            }
+            state.runtime.as_ref().unwrap().block_on(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+        }
+        assert!(!state.actions.busy);
+        assert!(state.actions.artwork.is_none());
+        assert!(state.actions.tracked_jobs.contains(&1001));
+    }
+
+    #[test]
+    fn artwork_replace_pause_keeps_dialog_open_for_confirmation() {
+        let mut app = artwork_app((960.0, 700.0));
+        app.state.actions.artwork.as_mut().unwrap().selected = Some("/art-0.jpg".into());
+        let status = ArtworkUpload {
+            uploaded: false,
+            destination: "poster.jpg".into(),
+            fingerprint: "demo".into(),
+            replace: true,
+        };
+        app.state
+            .apply_action_update(ActionUpdate::Saved(Ok(Change::Artwork(
+                ArtworkOutcome::ReplacePending(Some("/art-0.jpg".into()), status),
+            ))));
+        app.invalidate();
+        app.frame(1.0 / 60.0);
+        assert!(app.find("artwork-dialog-dialog").is_some());
+        assert!(app.find("art-replace").is_some());
+        assert!(app.find("art-upload").is_none());
+        assert!(app.find("artwork-replace-warning").is_some());
+        assert!(app.find("artwork-replace-confirm").is_some());
+        assert!(app.find("artwork-replace-cancel").is_some());
+        assert!(app.find("artwork-replace-destination").is_some());
+        let artwork = app.state.actions.artwork.as_ref().unwrap();
+        assert_eq!(artwork.selected.as_deref(), Some("/art-0.jpg"));
+        assert_eq!(artwork.status.value.as_ref().unwrap().fingerprint, "demo");
+        assert!(artwork.replace_prompt);
+
+        let cancel = app
+            .elements()
+            .into_iter()
+            .find(|node| node.key.as_deref() == Some("artwork-replace-cancel"))
+            .unwrap()
+            .rect;
+        click_rect(&mut app, cancel);
+        app.frame(1.0 / 60.0);
+        assert!(app.find("artwork-replace-confirm").is_none());
+        assert!(!app.state.actions.artwork.as_ref().unwrap().replace_prompt);
+        assert!(app.find("art-replace").is_some());
+
+        let replace = app
+            .elements()
+            .into_iter()
+            .find(|node| node.key.as_deref() == Some("art-replace"))
+            .unwrap()
+            .rect;
+        click_rect(&mut app, replace);
+        app.frame(1.0 / 60.0);
+        assert!(app.state.actions.artwork.as_ref().unwrap().replace_prompt);
+        assert!(app.find("artwork-replace-confirm").is_some());
+    }
 
     #[test]
     fn artwork_keeps_stable_keys_when_results_and_upload_review_arrive() {

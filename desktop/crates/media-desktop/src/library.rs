@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
 use media_client::{Job, Kind, Side, Title, Tree};
-use rune::tok::{self, type_};
+use rune::tok::type_;
 use rune::{
-    Align, El, GrowthSpec, Pixels, ScrollSpec, Spring, SurfaceFit, TextEdit, col, el, row, text,
+    Align, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, Transition, col, el, row,
     text_input,
 };
+use rune_kit_core::{SegmentedControl, Switch};
 
 use crate::icons;
 use crate::state::State;
 use crate::view::{
-    button, glyph, heading, icon_button, icon_text_button, interactive, load_status, muted, size,
-    theme,
+    glyph, heading, icon_button, interactive, kit, load_status, muted, queued_badge, size, theme,
 };
 
 const CARD_ROW: f32 = 114.0;
@@ -42,20 +42,24 @@ pub fn page(s: &State) -> El {
     let controls = row()
         .gap(8.0)
         .items_center()
-        .child(icon_text_button(
-            "movies",
-            "Movies",
-            &icons::FILM,
-            s.kind == Kind::Movie,
-            |s| s.browse(Kind::Movie),
-        ))
-        .child(icon_text_button(
-            "tv",
-            "TV shows",
-            &icons::TV,
-            s.kind == Kind::Tv,
-            |s| s.browse(Kind::Tv),
-        ))
+        .child(
+            SegmentedControl::new(
+                &["Movies", "TV Shows"],
+                Some(usize::from(s.kind == Kind::Tv)),
+            )
+            .key("library-kind")
+            .label("Library type")
+            .segment_key(0, "movies")
+            .segment_key(1, "tv")
+            .icon(0, &icons::FILM)
+            .icon(1, &icons::TV)
+            .fit()
+            .on_pick(|s: &mut State, index, _| {
+                s.browse([Kind::Movie, Kind::Tv][index]);
+            })
+            .build(kit())
+            .animated_changes(),
+        )
         .child(
             search_field(
                 "library-search",
@@ -66,13 +70,13 @@ pub fn page(s: &State) -> El {
             .w(260.0),
         )
         .child(el().grow(1.0))
-        .child(icon_text_button(
-            "local-only",
-            "Local only",
-            &icons::LOCAL,
-            s.local_only,
-            State::toggle_local_only,
-        ))
+        .child(
+            Switch::new(s.local_only)
+                .label("Local only")
+                .on_toggle(State::toggle_local_only)
+                .build(kit())
+                .key("local-only"),
+        )
         .child(icon_button(
             "refresh-library",
             "Refresh library",
@@ -81,10 +85,12 @@ pub fn page(s: &State) -> El {
         ));
 
     col()
+        .key("library-page")
         .grow(1.0)
         .min_h(0.0)
         .gap(9.0)
-        .motion(Spring::new(0.14, 0.0))
+        .transition(Transition::none())
+        .instant_changes()
         .child(heading("Library"))
         .child(controls)
         .child(
@@ -184,7 +190,7 @@ fn shelf_heading(s: &State, side: Side, count: usize) -> El {
     };
     col()
         .h(SHELF_HEADER)
-        .justify_center()
+        .pt(7.0)
         .gap(4.0)
         .role("group")
         .label(format!("{label} titles"))
@@ -205,7 +211,11 @@ fn shelf_heading(s: &State, side: Side, count: usize) -> El {
                 .child(muted(count.to_string()).grow(1.0))
                 .child(muted(location)),
         )
-        .children(status.or_else(|| (count == 0).then(|| muted("No titles match this view."))))
+        .children(
+            status
+                .or_else(|| (count == 0).then(|| muted("No titles match this view.")))
+                .map(|status| status.key("shelf-status")),
+        )
 }
 
 fn card(s: &State, side: Side, title: &Title) -> El {
@@ -251,19 +261,7 @@ fn card(s: &State, side: Side, title: &Title) -> El {
     if let Some(job) = active_job {
         let status_key = format!("title-job-{side}-{}", title.folder);
         labels = labels.child(if job.status == "queued" {
-            let accent = tok::accent(0, true);
-            el().key(status_key)
-                .label("Queued")
-                .w_fit()
-                .h(21.0)
-                .px(8.0)
-                .gap(4.0)
-                .items_center()
-                .radius(10.5)
-                .fill(accent.alpha(0.16))
-                .border(1.0, accent.alpha(0.30))
-                .child(glyph(&icons::CLOCK, 12.0, accent).a11y_hidden())
-                .child(text("Queued").font(type_::LABEL).color(accent))
+            queued_badge("Queued").key(status_key).label("Queued")
         } else {
             muted(job_text(job)).key(status_key)
         });
@@ -306,7 +304,7 @@ fn card(s: &State, side: Side, title: &Title) -> El {
         .radius(11.0)
         .fill(theme().control_track);
     let card = if running {
-        let accent = tok::accent(0, true);
+        let accent = crate::view::job_accent();
         card.linear_gradient(0.0, [(0.0, accent.alpha(0.22)), (1.0, accent.alpha(0.07))])
             .border(1.0, accent.alpha(0.30))
     } else {
@@ -349,29 +347,6 @@ pub fn tree_name(tree: Tree) -> &'static str {
     }
 }
 
-pub fn version_tabs(tree: Tree) -> El {
-    row()
-        .gap(4.0)
-        .padding(3.0)
-        .radius(8.0)
-        .fill(theme().bg)
-        .role("tablist")
-        .label("Title file version")
-        .children(
-            [("raw", Tree::Raw), ("compressed", Tree::Compressed)]
-                .into_iter()
-                .map(|(key, target)| {
-                    button(key, tree_name(target), tree == target, move |s| {
-                        if let Some(project) = &mut s.project {
-                            project.tree = target;
-                        }
-                    })
-                    .role("tab")
-                    .a11y_selected(tree == target)
-                }),
-        )
-}
-
 pub fn search_field(
     key: &'static str,
     label: &'static str,
@@ -384,7 +359,7 @@ pub fn search_field(
         .h(34.0)
         .px(9.0)
         .radius(7.0)
-        .fill(theme().control_track)
+        .fill(kit().c.bg_deep)
         .child(glyph(&icons::SEARCH, 15.0, theme().text_secondary))
         .child(
             text_input(field, type_::BODY)

@@ -60,9 +60,8 @@ pub struct Shelf {
 pub struct Project {
     pub title: Title,
     pub side: Side,
-    pub tree: Tree,
-    pub query: TextEdit,
-    pub missing_only: bool,
+    pub raw_open: bool,
+    pub compressed_open: bool,
     pub poster: Option<Pixels>,
     pub thumb: Option<Pixels>,
 }
@@ -166,6 +165,7 @@ pub struct State {
     pub offline: bool,
     pub connection_error: Option<String>,
     pub queue_open: bool,
+    pub sidebar_collapsed: bool,
     pub history_open: bool,
     pub kind: Kind,
     pub query: TextEdit,
@@ -226,6 +226,7 @@ impl State {
             offline: false,
             connection_error: None,
             queue_open: false,
+            sidebar_collapsed: false,
             history_open: false,
             kind: Kind::Movie,
             query: TextEdit::new(""),
@@ -375,17 +376,11 @@ impl State {
     pub fn open_project(&mut self, title: Title, side: Side) {
         self.close_project();
         self.restore_library_scroll = true;
-        let tree = if title.has_tree(Tree::Compressed) || !title.has_tree(Tree::Raw) {
-            Tree::Compressed
-        } else {
-            Tree::Raw
-        };
         self.project = Some(Project {
             title,
             side,
-            tree,
-            query: TextEdit::new(""),
-            missing_only: false,
+            raw_open: true,
+            compressed_open: true,
             poster: None,
             thumb: None,
         });
@@ -456,6 +451,17 @@ impl State {
             request.abort();
         }
         self.refresh_detail();
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+    }
+
+    pub fn open_library(&mut self) {
+        if !self.queue_open {
+            self.close_project();
+        }
+        self.queue_open = false;
     }
 
     pub fn browse(&mut self, kind: Kind) {

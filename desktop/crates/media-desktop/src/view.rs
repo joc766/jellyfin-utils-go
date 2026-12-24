@@ -1,24 +1,69 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use media_client::{Job, JobAction, Kind};
 use rune::tok::{self, Theme, type_};
 use rune::{
-    Color, Cursor, Curve, Cx, Easing, El, Icon, Key, LineCap, Path, ScrollSpec, Shape, SurfaceFit,
-    Tx, canvas, col, el, row, text,
+    Chord, ChordKey, ChordMod, Color, Cursor, Curve, Cx, Easing, El, Icon, Key, KeyEvent, LineCap,
+    Path, ScrollSpec, Shape, SurfaceFit, Transition, Tx, canvas, col, el, row, text,
 };
 use rune_kit_core::sortable::{SortableItem, SortableList, watch_scroll_viewport};
-use rune_kit_core::{Dialog, Kit};
+use rune_kit_core::{Badge, Dialog, Kit, PaletteSeed, SegmentedControl};
 
 use crate::icons;
 use crate::state::{Load, State, actions, job_folder, waiting_jobs};
 
 const JOB_LIST: &str = "job-list";
 const WAITING_LIST: &str = "waiting-jobs";
+pub const TITLEBAR_HEIGHT: f32 = 38.0;
+
+const TOGGLE_SIDEBAR_SHORTCUT: Chord = Chord::new(ChordKey::Char('b')).with(ChordMod::Primary);
+const OPEN_LIBRARY_SHORTCUT: Chord = Chord::new(ChordKey::Char('1')).with(ChordMod::Primary);
+const OPEN_QUEUE_SHORTCUT: Chord = Chord::new(ChordKey::Char('2')).with(ChordMod::Primary);
+const FOCUS_LIBRARY_SEARCH_SHORTCUT: Chord =
+    Chord::new(ChordKey::Char('f')).with(ChordMod::Primary);
+
+fn sidebar_width(s: &State) -> f32 {
+    if s.sidebar_collapsed { 52.0 } else { 164.0 }
+}
 
 pub fn theme() -> Theme {
-    tok::theme(true)
+    let colors = &kit().c;
+    Theme {
+        bg: colors.bg_base,
+        control_track: colors.layer_02,
+        text: colors.text_base,
+        text_secondary: colors.text_muted,
+        hover: colors.hover,
+        press: colors.pressed,
+        ..tok::theme(true)
+    }
+}
+
+pub fn kit() -> &'static Kit {
+    static KIT: OnceLock<Kit> = OnceLock::new();
+    KIT.get_or_init(|| {
+        // Dark gallery palette with a blue accent to match the job indicators.
+        Kit::from_palette(PaletteSeed {
+            bg: Color::srgb(0x0a0a0a),
+            fg: Color::srgb(0xededed),
+            accent: Color::srgb(0x5294ff),
+        })
+    })
+}
+
+pub fn job_accent() -> Color {
+    kit().c.info.fg
+}
+
+pub fn queued_badge(label: impl Into<String>) -> El {
+    let info = &kit().c.info;
+    Badge::new(label)
+        .icon(&icons::CLOCK)
+        .colors(info.bg, info.fg, Some(info.border))
+        .build(kit())
+        .w_fit()
 }
 
 pub fn heading(label: impl Into<String>) -> El {
@@ -52,8 +97,8 @@ pub fn size(bytes: u64) -> String {
 }
 
 pub fn interactive(el: El) -> El {
-    el.hover(Color::WHITE.alpha(0.06))
-        .press(Color::WHITE.alpha(0.10))
+    el.hover(theme().hover)
+        .press(theme().press)
         .hover_motion(
             Curve::tween(0.08, Easing::EASE_OUT),
             Curve::tween(0.12, Easing::EASE_OUT),
@@ -70,7 +115,7 @@ pub fn glyph(icon: &'static Icon, size: f32, color: Color) -> El {
 }
 
 fn button_box(key: impl Into<String>, label: impl Into<String>, selected: bool) -> El {
-    let t = theme();
+    let colors = &kit().c;
     el().key(key.into())
         .role("button")
         .label(label.into())
@@ -79,9 +124,9 @@ fn button_box(key: impl Into<String>, label: impl Into<String>, selected: bool) 
         .radius(7.0)
         .items_center()
         .fill(if selected {
-            tok::accent(0, true).alpha(0.30)
+            colors.bg_accent
         } else {
-            t.control_track
+            colors.layer_03
         })
 }
 
@@ -155,36 +200,176 @@ pub fn load_status<T>(state: &Load<T>, label: &str) -> Option<El> {
     None
 }
 
-pub fn app(s: &State, cx: &mut Cx<State>) -> El {
-    cx.press_cursor(Cursor::Pointer);
-    let t = theme();
+fn titlebar(s: &State, leading_inset: f32) -> El {
+    let toggle = if s.sidebar_collapsed {
+        "Expand sidebar"
+    } else {
+        "Collapse sidebar"
+    };
+    // In icon-rail mode the traffic lights still need their full title-bar width.
+    let rail_width = sidebar_width(s).max(leading_inset + 46.0);
+    row()
+        .key("window-titlebar")
+        .w_full()
+        .h(TITLEBAR_HEIGHT)
+        .shrink_by(0.0)
+        .window_drag()
+        .child(
+            row()
+                .w(rail_width)
+                .h_full()
+                .shrink_by(0.0)
+                .items_center()
+                .justify_end()
+                .pr(8.0)
+                .fill(kit().c.layer_01)
+                .child(
+                    icon_button(
+                        "toggle-sidebar",
+                        toggle,
+                        &rune_kit_core::shell::SIDEBAR,
+                        State::toggle_sidebar,
+                    )
+                    .fill(Color::TRANSPARENT)
+                    .help(toggle)
+                    .expanded(!s.sidebar_collapsed)
+                    .no_window_drag(),
+                ),
+        )
+}
+
+fn sidebar(s: &State) -> El {
+    let collapsed = s.sidebar_collapsed;
     let active = s.jobs.value.as_ref().map_or(0, |page| {
         page.jobs.iter().filter(|job| !job.finished).count()
     });
-    let toolbar = row()
-        .gap(8.0)
-        .items_center()
-        .child(heading("Media Manager").grow(1.0))
-        .child(icon_text_button(
+    col()
+        .key("navigation-sidebar")
+        .role("navigation")
+        .label("Media Manager navigation")
+        .w(sidebar_width(s))
+        .h_full()
+        .shrink_by(0.0)
+        .padding(10.0)
+        .pt(16.0)
+        .gap(6.0)
+        .fill(kit().c.layer_01)
+        .child(sidebar_button(
+            collapsed,
             "library",
             "Library",
             &icons::LIBRARY,
             !s.queue_open,
-            |s| {
-                if !s.queue_open {
-                    s.close_project();
-                }
-                s.queue_open = false;
-            },
+            State::open_library,
         ))
-        .child(icon_text_button(
+        .child(sidebar_button(
+            collapsed,
             "queue",
             format!("Queue · {active}"),
             &icons::QUEUE,
             s.queue_open,
             |s| s.open_queue(),
         ))
-        .child(button("open-web", "Open web app", false, |s| s.open_web()));
+        .child(el().grow(1.0))
+        .child(sidebar_web_link(collapsed))
+}
+
+fn sidebar_button(
+    collapsed: bool,
+    key: &'static str,
+    label: impl Into<String>,
+    icon: &'static Icon,
+    selected: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    let label = label.into();
+    let colors = &kit().c;
+    let ink = if selected {
+        colors.text_base
+    } else {
+        colors.text_muted
+    };
+    let entry = row()
+        .key(key)
+        .role("button")
+        .label(&label)
+        .focusable(true)
+        .h(32.0)
+        .w_full()
+        .items_center()
+        .radius(6.0)
+        .fill(if selected {
+            colors.layer_03
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            action(s);
+            tx.instant();
+        })
+        .child(glyph(icon, 16.0, ink).a11y_hidden());
+    interactive(if collapsed {
+        entry.center().help(label)
+    } else {
+        entry
+            .px(8.0)
+            .gap(8.0)
+            .child(body(label).color(ink).min_w(0.0))
+    })
+}
+
+fn sidebar_web_link(collapsed: bool) -> El {
+    let ink = kit().c.text_muted;
+    let link = row()
+        .key("open-web")
+        .role("link")
+        .label("Open web app")
+        .focusable(true)
+        .w_full()
+        .h(32.0)
+        .items_center()
+        .radius(6.0)
+        .on_press(|s: &mut State| s.open_web());
+    let icon = glyph(&icons::EXTERNAL_LINK, 15.0, ink).a11y_hidden();
+    interactive(if collapsed {
+        link.center().help("Open web app").child(icon)
+    } else {
+        link.px(8.0)
+            .gap(8.0)
+            .child(body("Open web app").color(ink).grow(1.0).min_w(0.0))
+            .child(icon)
+    })
+}
+
+fn shortcuts(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if TOGGLE_SIDEBAR_SHORTCUT.matches_tx(event, tx) {
+        s.toggle_sidebar();
+        true
+    } else if OPEN_LIBRARY_SHORTCUT.matches_tx(event, tx) {
+        s.open_library();
+        true
+    } else if OPEN_QUEUE_SHORTCUT.matches_tx(event, tx) {
+        s.open_queue();
+        true
+    } else if FOCUS_LIBRARY_SEARCH_SHORTCUT.matches_tx(event, tx) {
+        if s.queue_open || s.preview.is_some() || s.project.is_some() {
+            return false;
+        }
+        tx.focus("library-search", true);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn app(s: &State, cx: &mut Cx<State>) -> El {
+    cx.press_cursor(Cursor::Pointer);
+    let chrome = cx.chrome_insets();
+    let leading_inset = if cfg!(target_os = "macos") {
+        chrome.leading.max(70.0)
+    } else {
+        chrome.leading
+    };
     let connection = match (&s.connection_error, &s.jobs.error, &s.jobs.value) {
         _ if s.offline => "Offline demo".into(),
         (Some(error), _, _) | (_, Some(error), _) => format!("{} · {error}", s.server),
@@ -210,21 +395,21 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
         .flat_map(|page| &page.jobs)
         .filter(|job| job.status == "queued")
         .count();
-    let mut root = col()
-        .w_full()
+    let mut main = col()
+        .key("main-pane")
+        .grow(1.0)
+        .min_w(0.0)
         .h_full()
         .padding(20.0)
         .gap(14.0)
-        .fill(t.bg)
-        .child(toolbar)
-        .children(actions::notifications(s))
         .child(content);
-    if !s.queue_open
-        && let Some(job) = running
-    {
-        root = root.child(current_job_bar(s, job, waiting));
+    let current_job = running.filter(|_| !s.queue_open);
+    if let Some(job) = current_job {
+        main = main.child(current_job_bar(s, job, waiting));
     }
     let mut layer = Vec::new();
+    let toast_inset = if current_job.is_some() { 118.0 } else { 48.0 };
+    layer.extend(actions::notifications(s, toast_inset));
     actions::render_dialogs(s, &mut layer);
     if s.queue_open && s.history_open {
         history_filter_dialog(s, &mut layer);
@@ -235,7 +420,22 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
     {
         cancel_job_dialog(s, job, &mut layer);
     }
-    rune_kit_core::root(root.child(muted(connection)), layer)
+    let root = col()
+        .w_full()
+        .h_full()
+        .fill(theme().bg)
+        .pt(chrome.top)
+        .on_menu_shortcut(shortcuts)
+        .child(titlebar(s, leading_inset))
+        .child(
+            row()
+                .w_full()
+                .min_h(0.0)
+                .grow(1.0)
+                .child(sidebar(s))
+                .child(main.child(muted(connection))),
+        );
+    rune_kit_core::root(root, layer)
 }
 
 fn cancel_job_dialog(s: &State, job: &Job, layer: &mut Vec<El>) {
@@ -279,7 +479,7 @@ fn cancel_job_dialog(s: &State, job: &Job, layer: &mut Vec<El>) {
                     },
                 )),
         )
-        .build(&Kit::neutral(true), layer);
+        .build(kit(), layer);
 }
 
 fn capitalized(value: &str) -> String {
@@ -308,7 +508,7 @@ fn current_job_bar(s: &State, job: &Job, waiting: usize) -> El {
         .remaining_seconds
         .filter(|seconds| *seconds > 0.0)
         .map(|seconds| format!("{} left", clock_text(seconds)));
-    let accent = tok::accent(0, true);
+    let accent = job_accent();
     let mut bar = row()
         .w(200.0)
         .h(4.0)
@@ -344,6 +544,7 @@ fn current_job_bar(s: &State, job: &Job, waiting: usize) -> El {
         bar_row
             .child(glyph(&icons::CHEVRON_RIGHT, 16.0, theme().text_secondary))
             .key("current-job-bar")
+            .transition(Transition::none())
             .role("button")
             .label("Current job · Open queue")
             .focusable(true)
@@ -353,30 +554,59 @@ fn current_job_bar(s: &State, job: &Job, waiting: usize) -> El {
             .radius(10.0)
             .linear_gradient(0.0, [(0.0, accent.alpha(0.22)), (1.0, accent.alpha(0.07))])
             .border(1.0, accent.alpha(0.30))
-            .on_press(|s: &mut State| s.open_queue()),
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                s.open_queue();
+                tx.instant();
+            }),
     )
 }
 
 fn queue(s: &State) -> El {
-    let mut pane = col().grow(1.0).min_h(0.0).gap(10.0).child(heading("Queue"));
+    let mut pane = col()
+        .key("queue-page")
+        .transition(Transition::none())
+        .instant_changes()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(heading("Queue"));
     let load = if s.history_open { &s.history } else { &s.jobs };
     pane = pane.child(
         row()
-            .gap(6.0)
-            .child(button("active-jobs", "Active", !s.history_open, |s| {
-                s.history_open = false
-            }))
-            .child(button("history", "History", s.history_open, |s| {
-                s.history_open = true;
-                s.load_history(None);
-            }))
-            .child(button("refresh-jobs", "Refresh", false, |s| {
-                if s.history_open {
-                    s.load_history(None)
-                } else {
-                    s.refresh_jobs()
-                }
-            })),
+            .gap(8.0)
+            .items_center()
+            .child(
+                SegmentedControl::new(&["Active", "History"], Some(usize::from(s.history_open)))
+                    .key("queue-view")
+                    .label("Queue view")
+                    .segment_key(0, "active-jobs")
+                    .segment_key(1, "history")
+                    .icon(0, &icons::ACTIVITY)
+                    .icon(1, &icons::CLOCK)
+                    .fit()
+                    .on_pick(|s: &mut State, index, _| {
+                        if index == 1 {
+                            s.history_open = true;
+                            s.load_history(None);
+                        } else {
+                            s.history_open = false;
+                        }
+                    })
+                    .build(kit())
+                    .animated_changes(),
+            )
+            .child(icon_button(
+                "refresh-jobs",
+                "Refresh queue",
+                &icons::REFRESH,
+                |s| {
+                    if s.history_open {
+                        s.load_history(None)
+                    } else {
+                        s.refresh_jobs()
+                    }
+                },
+            )),
     );
     if let Some(status) = load_status(load, "jobs") {
         pane = pane.child(status);
@@ -440,7 +670,7 @@ fn queue(s: &State) -> El {
                         move_waiting_job(s, &order, movement.from_index, movement.to_index, tx);
                     }
                 })
-                .build(&Kit::neutral(true))
+                .build(kit())
                 .max_w(900.0);
             list = list.child(body("Waiting")).child(sortable);
         }
@@ -632,10 +862,14 @@ fn history_card(s: &State, job: &Job, selected: bool) -> El {
     let content = col()
         .grow(1.0)
         .min_w(0.0)
+        .self_stretch()
         .gap(5.0)
         .child(job_header(s, job))
+        .children(expanded.then(|| history_details(job).key("history-details")))
+        .child(el().grow(1.0))
         .child(
             row()
+                .key("history-footer")
                 .items_center()
                 .gap(8.0)
                 .child(
@@ -647,8 +881,7 @@ fn history_card(s: &State, job: &Job, selected: bool) -> El {
                         .min_w(0.0),
                 )
                 .child(details.shrink_by(0.0)),
-        )
-        .children(expanded.then(|| history_details(job)));
+        );
     job_card(s, job, content)
 }
 
@@ -843,7 +1076,7 @@ fn history_filter_dialog(s: &State, layer: &mut Vec<El>) {
                         })),
                 ),
         )
-        .build(&Kit::neutral(true), layer);
+        .build(kit(), layer);
 }
 
 fn history_kind_matches(filter: &str, job: &Job) -> bool {
@@ -928,11 +1161,11 @@ fn job_header(s: &State, job: &Job) -> El {
         .h(21.0)
         .items_center()
         .radius(10.5)
-        .fill(tok::accent(0, true).alpha(0.18))
+        .fill(kit().c.info.bg)
         .child(
             text(job_action(job).to_uppercase())
                 .font(type_::LABEL)
-                .color(tok::accent(0, true)),
+                .color(job_accent()),
         );
     let title_el = if let Some((target_title, side, target_kind)) = s.job_target(job) {
         el().key(format!("job-title-{}", job.id))
@@ -949,7 +1182,7 @@ fn job_header(s: &State, job: &Job) -> El {
             .child(
                 text(title.clone())
                     .font(type_::BODY)
-                    .color(tok::accent(0, true))
+                    .color(job_accent())
                     .truncate(),
             )
     } else {
@@ -969,7 +1202,7 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
     let phase = job.transfer_phase.as_deref().and_then(transfer_phase_label);
     let percent_el = text(format!("{percent:.1}%"))
         .font(type_::TITLE)
-        .color(tok::accent(0, true));
+        .color(job_accent());
     let transfer = job
         .media
         .as_ref()
@@ -998,11 +1231,7 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
     let mut bar = row().grow(1.0).h(4.0).radius(2.0).fill(theme().bg);
     if percent > 0.0 {
         bar = bar
-            .child(
-                el().grow(percent as f32)
-                    .radius(2.0)
-                    .fill(tok::accent(0, true)),
-            )
+            .child(el().grow(percent as f32).radius(2.0).fill(job_accent()))
             .child(el().grow((100.0 - percent) as f32));
     }
     card = card.child(
@@ -1119,7 +1348,7 @@ pub fn job_ring(_s: &State, job: &Job, size: f32) -> El {
     let color = if paused {
         rune::oklch(0.78, 0.12, 75.0)
     } else {
-        tok::accent(0, true)
+        job_accent()
     };
     let center = size / 2.0;
     let radius = (size / 2.0 - 2.5).max(1.0);
