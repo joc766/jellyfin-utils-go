@@ -7,6 +7,7 @@ use media_client::{
     MissingCopies, Movie, Result, Side, Title, TitleFile, Tree,
 };
 use rune::{Pixels, TextEdit, Tx, Waker};
+use rune_kit_core::SelectState;
 use rune_kit_core::sortable::SortableState;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -221,6 +222,7 @@ pub struct State {
     pub history_query: TextEdit,
     pub history_filters: HistoryFilters,
     pub history_filter_draft: Option<HistoryFilters>,
+    pub history_kind_picker: SelectState,
     pub history_expanded: HashSet<u64>,
     pub preview: Option<Preview>,
     pub position: u8,
@@ -282,6 +284,7 @@ impl State {
             history_query: TextEdit::new(""),
             history_filters: HistoryFilters::default(),
             history_filter_draft: None,
+            history_kind_picker: SelectState::default(),
             history_expanded: HashSet::new(),
             preview: None,
             position: 10,

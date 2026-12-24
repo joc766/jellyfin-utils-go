@@ -1,19 +1,16 @@
 use std::sync::Arc;
 
 use media_client::{Job, Kind, Side, Title, Tree};
-use rune::tok::type_;
-use rune::{
-    Align, El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, Transition, col, el, row,
-    text_input,
-};
+use rune::{El, GrowthSpec, Pixels, ScrollSpec, SurfaceFit, TextEdit, Transition, col, el, row};
 use rune_kit_core::{
-    Badge, ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, SegmentedControl, Switch,
+    Badge, ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, Switch, TextInput,
 };
 
 use crate::icons;
 use crate::state::{State, actions};
 use crate::view::{
-    glyph, heading, icon_button, interactive, kit, load_status, muted, queued_badge, size, theme,
+    glyph, heading, icon_button, interactive, kit, load_status, muted, queued_badge,
+    segmented_control, segmented_kit, size, theme,
 };
 
 const CARD_ROW: f32 = 114.0;
@@ -45,7 +42,7 @@ pub fn page(s: &State, layer: &mut Vec<El>) -> El {
         .gap(8.0)
         .items_center()
         .child(
-            SegmentedControl::new(
+            segmented_control(
                 &["Movies", "TV Shows"],
                 Some(usize::from(s.kind == Kind::Tv)),
             )
@@ -59,7 +56,7 @@ pub fn page(s: &State, layer: &mut Vec<El>) -> El {
             .on_pick(|s: &mut State, index, _| {
                 s.browse([Kind::Movie, Kind::Tv][index]);
             })
-            .build(kit())
+            .build(segmented_kit())
             .animated_changes(),
         )
         .child(
@@ -67,6 +64,7 @@ pub fn page(s: &State, layer: &mut Vec<El>) -> El {
                 "library-search",
                 "Search local and remote titles",
                 &s.query,
+                false,
                 |s: &mut State| &mut s.query,
             )
             .w(260.0),
@@ -364,6 +362,7 @@ fn library_menu_trigger(s: &State, title: &Title) -> El {
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Small)
         .label("Title actions")
+        .help("Title actions")
         .expanded(open)
         .on_press(move |s: &mut State| s.open_library_menu(press_folder.clone(), None))
         .build(kit())
@@ -474,25 +473,39 @@ pub fn search_field(
     key: &'static str,
     label: &'static str,
     field: &TextEdit,
+    disabled: bool,
+    on_edit: impl Fn(&mut State) -> &mut TextEdit + Clone + 'static,
+) -> El {
+    let clear_edit = on_edit.clone();
+    let mut input = TextInput::new(field)
+        .placeholder(label)
+        .label(label)
+        .leading_icon(&icons::SEARCH)
+        .disabled(disabled)
+        .on_edit(on_edit)
+        .width(None);
+    if !field.text.is_empty() {
+        input = input
+            .clear_button()
+            .clear_button_label(format!("Clear {label}"))
+            .on_action(move |s: &mut State, _| clear_edit(s).clear());
+    }
+    input.build(kit()).key(key)
+}
+
+pub fn text_field(
+    key: &'static str,
+    label: &'static str,
+    field: &TextEdit,
+    disabled: bool,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
-    row()
-        .items_center()
-        .gap(6.0)
-        .h(34.0)
-        .px(9.0)
-        .radius(7.0)
-        .fill(kit().c.bg_deep)
-        .child(glyph(&icons::SEARCH, 15.0, theme().text_secondary))
-        .child(
-            text_input(field, type_::BODY)
-                .key(key)
-                .label(label)
-                .placeholder(label, theme().text_secondary)
-                .single_line()
-                .align_y(Align::Center)
-                .grow(1.0)
-                .min_w(0.0)
-                .on_edit(on_edit),
-        )
+    TextInput::new(field)
+        .placeholder(label)
+        .label(label)
+        .disabled(disabled)
+        .on_edit(on_edit)
+        .width(None)
+        .build(kit())
+        .key(key)
 }

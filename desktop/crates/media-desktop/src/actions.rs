@@ -12,15 +12,15 @@ use rune::{
     TextEdit, Tx, col, el, row, text,
 };
 use rune_kit_core::{
-    Badge, Button, ButtonVariant, Callout, Checkbox, Dialog, Select, SelectAppearance, SelectState,
-    Toast, ToastRegion,
+    Badge, Button, ButtonVariant, Callout, Checkbox, Dialog, RadioGroup, RadioItem, Select,
+    SelectAppearance, SelectState, Toast, ToastRegion,
 };
 
 use super::{Load, State, Update};
 use crate::icons;
-use crate::library::{image, search_field};
+use crate::library::{image, search_field, text_field};
 use crate::posters::load_image;
-use crate::view::{body, button, glyph, icon_button_box, kit, muted, size, theme};
+use crate::view::{body, glyph, icon_button_box, kit, muted, size, theme};
 
 #[derive(Default)]
 pub struct Actions {
@@ -1804,13 +1804,14 @@ pub fn tag_control(s: &State, file: &FileCopy) -> El {
         .child(muted("Version tag").grow(1.0))
         .child(body(value))
         .child(
-            icon_button_box("edit-version", "Edit version tag", &icons::PENCIL)
+            icon_button_box("Edit version tag", &icons::PENCIL)
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     s.begin_tag(file.clone());
                     tx.focus("version-tag", false);
                 })
-                .help("Edit version tag")
-                .disabled(s.offline || s.actions.busy),
+                .disabled(s.offline || s.actions.busy)
+                .build(kit())
+                .key("edit-version"),
         )
 }
 
@@ -1853,13 +1854,13 @@ pub fn tag_editor(s: &State) -> El {
                 .wrap(),
         )
         .child(
-            search_field(
+            text_field(
                 "version-tag",
                 "Version tag",
                 &edit.value,
+                s.actions.busy,
                 |s: &mut State| &mut s.actions.edit.as_mut().expect("tag editor").value,
             )
-            .key("version-tag-field")
             .on_key_preview(move |s: &mut State, event, _| match event.key {
                 Key::Enter => {
                     if valid {
@@ -1872,8 +1873,7 @@ pub fn tag_editor(s: &State) -> El {
                     true
                 }
                 _ => false,
-            })
-            .disabled(s.actions.busy),
+            }),
         )
         .children((!valid).then(|| {
             text("Use a short tag without filename separators.")
@@ -1885,21 +1885,31 @@ pub fn tag_editor(s: &State) -> El {
 }
 
 fn action_buttons(s: &State, label: &'static str, submit: fn(&mut State), enabled: bool) -> El {
+    let busy = s.actions.busy;
     row()
+        .key("action-buttons")
         .gap(8.0)
+        .items_center()
         .child(el().grow(1.0))
         .child(
-            button("close-action", "Cancel", false, State::close_action_dialogs)
-                .disabled(s.actions.busy),
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .disabled(busy)
+                .on_press(State::close_action_dialogs)
+                .build(kit())
+                .key("close-action"),
         )
         .child(
-            button(
-                "submit-action",
-                if s.actions.busy { "Working…" } else { label },
-                true,
-                submit,
-            )
-            .disabled(s.actions.busy || !enabled),
+            Button::new(if busy { "Working…" } else { label })
+                .variant(if busy {
+                    ButtonVariant::Loading
+                } else {
+                    ButtonVariant::Submit
+                })
+                .disabled(busy || !enabled)
+                .on_press(submit)
+                .build(kit())
+                .key("submit-action"),
         )
 }
 
@@ -1941,10 +1951,11 @@ fn transfer_dialog(s: &State, transfer: &Transfer, layer: &mut Vec<El>) {
             ));
         }
         contents = contents.child(
-            search_field(
+            text_field(
                 "upload-name",
                 "Remote filename",
                 &transfer.destination,
+                s.actions.busy,
                 |s: &mut State| {
                     let transfer = s.actions.transfer.as_mut().expect("transfer dialog");
                     transfer.approved = None;
@@ -1957,8 +1968,7 @@ fn transfer_dialog(s: &State, transfer: &Transfer, layer: &mut Vec<El>) {
                     return true;
                 }
                 false
-            })
-            .disabled(s.actions.busy),
+            }),
         );
         if !valid_upload_name(
             transfer.destination.text.trim(),
@@ -1971,21 +1981,24 @@ fn transfer_dialog(s: &State, transfer: &Transfer, layer: &mut Vec<El>) {
             let approved = transfer.approved.as_ref() == Some(&revision);
             contents = contents
                 .child(
-                    button(
-                        "replace-remote",
-                        if approved {
-                            "✓ Replace this remote file"
-                        } else {
-                            "Replace this remote file"
-                        },
-                        approved,
-                        move |s| {
-                            if let Some(transfer) = &mut s.actions.transfer {
-                                transfer.approved = (!approved).then(|| revision.clone());
+                    Checkbox::new(approved)
+                        .label("Replace this remote file")
+                        .on_toggle({
+                            let revision = revision.clone();
+                            move |s: &mut State| {
+                                if let Some(transfer) = &mut s.actions.transfer {
+                                    transfer.approved =
+                                        if transfer.approved.as_ref() == Some(&revision) {
+                                            None
+                                        } else {
+                                            Some(revision.clone())
+                                        };
+                                }
                             }
-                        },
-                    )
-                    .disabled(s.actions.busy),
+                        })
+                        .disabled(s.actions.busy)
+                        .build(kit())
+                        .key("replace-remote"),
                 )
                 .child(muted(format!(
                     "Existing: {} · {}",
@@ -2049,55 +2062,67 @@ fn vmaf_dialog(s: &State, test: &Vmaf, layer: &mut Vec<El>) {
     if test.references.is_empty() {
         contents = contents.child(body("No compatible local Raw reference is available."));
     }
-    contents = contents
-        .child(
-            col()
-                .gap(4.0)
-                .max_h(170.0)
-                .scroll(ScrollSpec::default())
-                .children(test.references.iter().enumerate().map(|(index, copy)| {
-                    button(
-                        format!("vmaf-reference-{index}"),
-                        basename(&copy.path),
-                        test.selected == Some(index),
-                        move |s| {
+    let references = test
+        .references
+        .iter()
+        .enumerate()
+        .fold(
+            RadioGroup::new().label("Local Raw reference"),
+            |group, (index, copy)| {
+                let label = basename(&copy.path).to_owned();
+                group.item(
+                    RadioItem::new(label, test.selected == Some(index))
+                        .key(format!("vmaf-reference-{index}"))
+                        .on_select(move |s: &mut State| {
                             if let Some(test) = &mut s.actions.vmaf {
                                 test.selected = Some(index);
                             }
-                        },
-                    )
-                    .disabled(s.actions.busy)
-                })),
+                        }),
+                )
+            },
         )
+        .disabled(s.actions.busy)
+        .key("vmaf-references")
+        .build(kit());
+    let full = test.full;
+    let scope = crate::view::segmented_control(&["Sample", "Full"], Some(usize::from(full)))
+        .key("vmaf-scope")
+        .label("VMAF test length")
+        .segment_key(0, "vmaf-Sample")
+        .segment_key(1, "vmaf-Full")
+        .width(Some(220.0))
+        .aria_disabled(s.actions.busy)
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some(test) = &mut s.actions.vmaf {
+                test.full = index == 1;
+            }
+        })
+        .build(crate::view::segmented_kit());
+    contents = contents
         .child(
-            row()
+            col()
+                .key("vmaf-reference-list")
                 .gap(6.0)
-                .children([("Sample", false), ("Full", true)].map(|(label, full)| {
-                    button(
-                        format!("vmaf-{label}"),
-                        label,
-                        test.full == full,
-                        move |s| {
-                            if let Some(test) = &mut s.actions.vmaf {
-                                test.full = full;
-                            }
-                        },
-                    )
-                    .disabled(s.actions.busy)
-                })),
-        );
+                .max_h(210.0)
+                .scroll(ScrollSpec::default())
+                .child(references),
+        )
+        .child(scope);
     Dialog::new("vmaf-dialog", "VMAF test")
         .open(true)
         .width(520.0)
         .fit()
+        .body_padded(true)
+        .body_scrollable(true)
         .close_button(false)
         .on_close(State::close_action_dialogs)
-        .child(contents.child(action_buttons(
+        .child(contents)
+        .footer(action_buttons(
             s,
             "Test",
             State::submit_vmaf,
             test.selected.is_some(),
-        )))
+        ))
         .build(kit(), layer);
 }
 
@@ -2231,17 +2256,19 @@ fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
                     "omdb-query",
                     "Title or IMDb ID",
                     &artwork.query,
+                    blocked,
                     |s: &mut State| &mut s.actions.artwork.as_mut().expect("artwork dialog").query,
                 )
                 .grow(1.0)
-                .min_w(0.0)
-                .disabled(blocked),
+                .min_w(0.0),
             )
             .child(
-                button("omdb-search", "Search", false, |s| {
-                    s.load_artwork_provider(false)
-                })
-                .disabled(blocked),
+                Button::new("Search")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(blocked)
+                    .on_press(|s: &mut State| s.load_artwork_provider(false))
+                    .build(kit())
+                    .key("omdb-search"),
             );
     }
 
@@ -2558,6 +2585,8 @@ fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
     if s.actions.busy {
         info = info.child(muted("Working on Jellyfin upload…").key("artwork-working"));
     }
+    let busy = s.actions.busy;
+    let primary_disabled = primary_kind == ArtworkPrimary::None || busy;
     let footer = row()
         .key("artwork-actions")
         .w_full()
@@ -2565,17 +2594,24 @@ fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
         .items_center()
         .child(info)
         .child(
-            button("art-apply", "Save locally", false, State::save_artwork)
-                .disabled(blocked || !artwork_selected_valid(artwork)),
+            Button::new("Save locally")
+                .variant(ButtonVariant::Outline)
+                .disabled(blocked || !artwork_selected_valid(artwork))
+                .on_press(State::save_artwork)
+                .build(kit())
+                .key("art-apply"),
         )
         .child(
-            button(
-                primary_key,
-                primary_label,
-                true,
-                State::artwork_primary_action,
-            )
-            .disabled(primary_kind == ArtworkPrimary::None),
+            Button::new(primary_label)
+                .variant(if s.actions.busy {
+                    ButtonVariant::Loading
+                } else {
+                    ButtonVariant::Submit
+                })
+                .disabled(primary_disabled)
+                .on_press(State::artwork_primary_action)
+                .build(kit())
+                .key(primary_key),
         );
 
     let mut dialog = Dialog::new("artwork-dialog", title)
@@ -2611,14 +2647,17 @@ fn replace_artwork_dialog(artwork: &Artwork, layer: &mut Vec<El>) {
     };
     Dialog::alert("replace-artwork-dialog", "Replace artwork on Jellyfin?")
         .open(true)
+        .width(540.0)
         .fit()
+        .body_padded(true)
+        .body_scrollable(true)
         .close_button(false)
         .focus_return("art-replace")
         .on_close(State::dismiss_artwork_replace)
         .child(
             col()
                 .key("artwork-replace-body")
-                .gap(8.0)
+                .gap(14.0)
                 .child(
                     text(format!(
                         "Jellyfin already has a {art} for this title. Continuing will replace:"
@@ -2639,18 +2678,21 @@ fn replace_artwork_dialog(artwork: &Artwork, layer: &mut Vec<El>) {
             row()
                 .key("artwork-replace-actions")
                 .gap(8.0)
-                .child(button(
-                    "artwork-replace-cancel",
-                    "Cancel",
-                    false,
-                    State::dismiss_artwork_replace,
-                ))
-                .child(button(
-                    "artwork-replace-confirm",
-                    "Replace artwork",
-                    true,
-                    State::confirm_replace_artwork,
-                )),
+                .items_center()
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(State::dismiss_artwork_replace)
+                        .build(kit())
+                        .key("artwork-replace-cancel"),
+                )
+                .child(
+                    Button::new("Replace artwork")
+                        .variant(ButtonVariant::Danger)
+                        .on_press(State::confirm_replace_artwork)
+                        .build(kit())
+                        .key("artwork-replace-confirm"),
+                ),
         )
         .build(kit(), layer);
 }
@@ -2789,20 +2831,20 @@ fn cleanup_dialog(s: &State, cleanup: &Cleanup, layer: &mut Vec<El>) {
     let mut footer = row().gap(8.0).items_center().child(
         Button::new("Cancel")
             .variant(ButtonVariant::Neutral)
+            .disabled(busy)
             .on_press(State::cancel_cleanup)
             .build(kit())
-            .key("cleanup-cancel")
-            .disabled(busy),
+            .key("cleanup-cancel"),
     );
     if cleanup.error.is_some() {
         footer = footer.child(
             Button::new("Refresh files")
                 .variant(ButtonVariant::Outline)
                 .icon(&icons::REFRESH)
+                .disabled(busy)
                 .on_press(State::refresh_after_cleanup_error)
                 .build(kit())
-                .key("cleanup-refresh")
-                .disabled(busy),
+                .key("cleanup-refresh"),
         );
     } else {
         let confirm_label = if busy {
@@ -2944,20 +2986,20 @@ fn delete_dialog(s: &State, delete: &Delete, layer: &mut Vec<El>) {
     let mut footer = row().key("delete-actions").gap(8.0).items_center().child(
         Button::new("Cancel")
             .variant(ButtonVariant::Neutral)
+            .disabled(busy)
             .on_press(State::cancel_delete)
             .build(kit())
-            .key("delete-cancel")
-            .disabled(busy),
+            .key("delete-cancel"),
     );
     if delete.error.is_some() {
         footer = footer.child(
             Button::new("Refresh files")
                 .variant(ButtonVariant::Outline)
                 .icon(&icons::REFRESH)
+                .disabled(busy)
                 .on_press(State::refresh_after_delete_error)
                 .build(kit())
-                .key("delete-refresh")
-                .disabled(busy),
+                .key("delete-refresh"),
         );
     } else {
         let confirm_label = if busy {
@@ -3217,7 +3259,7 @@ mod tests {
         assert!(
             app.elements()
                 .iter()
-                .any(|node| node.key.as_deref() == Some("omdb-query") && node.focused)
+                .any(|node| node.focused && node.path.contains("omdb-query"))
         );
 
         let trigger = app.find("artwork-provider-trigger").unwrap();

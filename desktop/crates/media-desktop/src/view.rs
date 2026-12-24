@@ -1,15 +1,17 @@
 use std::sync::{Arc, OnceLock};
 
-use std::f32::consts::{FRAC_PI_2, TAU};
-
 use media_client::{Job, JobAction, Kind};
 use rune::tok::{self, Theme, type_};
 use rune::{
-    Chord, ChordKey, ChordMod, Color, Cursor, Curve, Cx, Easing, El, Icon, Key, KeyEvent, LineCap,
-    Path, ScrollSpec, Shape, SurfaceFit, Transition, Tx, canvas, col, el, row, text,
+    Chord, ChordKey, ChordMod, Color, Cursor, Curve, Cx, Easing, El, Icon, Key, KeyEvent,
+    ScrollSpec, SurfaceFit, Transition, Tx, col, el, row, text,
 };
 use rune_kit_core::sortable::{SortableItem, SortableList, watch_scroll_viewport};
-use rune_kit_core::{Badge, Dialog, Kit, PaletteSeed, SegmentedControl};
+use rune_kit_core::{
+    Badge, Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Loader,
+    PaletteSeed, Progress, ProgressCircle, SegmentedControl, SegmentedLook, Select,
+    SelectAppearance,
+};
 
 use crate::icons;
 use crate::state::{Load, State, actions, job_folder, waiting_jobs};
@@ -51,6 +53,28 @@ pub fn kit() -> &'static Kit {
             accent: Color::srgb(0x5294ff),
         })
     })
+}
+
+pub fn segmented_kit() -> &'static Kit {
+    static RAW: OnceLock<Kit> = OnceLock::new();
+    RAW.get_or_init(|| {
+        let mut k = kit().clone();
+        k.c.pressed = Color::TRANSPARENT;
+        k
+    })
+}
+
+pub fn segmented_control<S: AsRef<str>>(labels: &[S], selected: Option<usize>) -> SegmentedControl {
+    let base = SegmentedLook::kit(kit());
+    let mut control = SegmentedControl::new(labels, selected).look(SegmentedLook {
+        hover_fill: Color::TRANSPARENT,
+        active_ink: base.inactive_ink,
+        ..base
+    });
+    if let Some(index) = selected {
+        control = control.segment_active_tint(index, base.indicator_fill, base.active_ink);
+    }
+    control
 }
 
 pub fn job_accent() -> Color {
@@ -114,35 +138,22 @@ pub fn glyph(icon: &'static Icon, size: f32, color: Color) -> El {
     rune::icon(icon, size).color(color)
 }
 
-fn button_box(key: impl Into<String>, label: impl Into<String>, selected: bool) -> El {
-    let colors = &kit().c;
-    el().key(key.into())
-        .role("button")
-        .label(label.into())
-        .focusable(true)
-        .h(32.0)
-        .radius(7.0)
-        .items_center()
-        .fill(if selected {
-            colors.bg_accent
-        } else {
-            colors.layer_03
-        })
-}
-
 pub fn button(
     key: impl Into<String>,
     label: impl Into<String>,
     selected: bool,
     action: impl Fn(&mut State) + 'static,
 ) -> El {
-    let label = label.into();
-    interactive(
-        button_box(key, label.clone(), selected)
-            .on_press(action)
-            .px(10.0)
-            .child(body(label)),
-    )
+    let key = key.into();
+    Button::new(label)
+        .variant(if selected {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Neutral
+        })
+        .on_press(action)
+        .build(kit())
+        .key(key)
 }
 
 pub fn icon_button(
@@ -151,20 +162,20 @@ pub fn icon_button(
     icon: &'static Icon,
     action: impl Fn(&mut State) + 'static,
 ) -> El {
-    icon_button_box(key, label, icon).on_press(action)
+    let key = key.into();
+    icon_button_box(label, icon)
+        .on_press(action)
+        .build(kit())
+        .key(key)
 }
 
-pub(crate) fn icon_button_box(
-    key: impl Into<String>,
-    label: impl Into<String>,
-    icon: &'static Icon,
-) -> El {
-    interactive(
-        button_box(key, label, false)
-            .size(32.0, 32.0)
-            .center()
-            .child(glyph(icon, 16.0, theme().text)),
-    )
+pub(crate) fn icon_button_box(label: impl Into<String>, icon: &'static Icon) -> IconButton {
+    let label = label.into();
+    IconButton::new(icon)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .label(label.clone())
+        .help(label)
 }
 
 pub fn icon_text_button(
@@ -174,15 +185,17 @@ pub fn icon_text_button(
     selected: bool,
     action: impl Fn(&mut State) + 'static,
 ) -> El {
-    let label = label.into();
-    interactive(
-        button_box(key, label.clone(), selected)
-            .on_press(action)
-            .px(10.0)
-            .gap(6.0)
-            .child(glyph(icon, 15.0, theme().text))
-            .child(body(label)),
-    )
+    let key = key.into();
+    Button::new(label)
+        .variant(if selected {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Neutral
+        })
+        .icon(icon)
+        .on_press(action)
+        .build(kit())
+        .key(key)
 }
 
 pub fn load_status<T>(state: &Load<T>, label: &str) -> Option<El> {
@@ -195,7 +208,18 @@ pub fn load_status<T>(state: &Load<T>, label: &str) -> Option<El> {
         return Some(muted(format!("{cached}{label}: {error}")));
     }
     if state.value.is_none() {
-        return Some(muted(format!("Loading {label}…")));
+        return Some(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    Loader::new()
+                        .size(14.0)
+                        .color(theme().text_secondary)
+                        .build(kit()),
+                )
+                .child(muted(format!("Loading {label}…"))),
+        );
     }
     None
 }
@@ -222,18 +246,23 @@ fn titlebar(s: &State, leading_inset: f32) -> El {
                 .items_center()
                 .justify_end()
                 .pr(8.0)
-                .fill(kit().c.layer_01)
+                .fill(if s.sidebar_collapsed {
+                    theme().bg
+                } else {
+                    kit().c.layer_01
+                })
                 .child(
-                    icon_button(
-                        "toggle-sidebar",
-                        toggle,
-                        &rune_kit_core::shell::SIDEBAR,
-                        State::toggle_sidebar,
-                    )
-                    .fill(Color::TRANSPARENT)
-                    .help(toggle)
-                    .expanded(!s.sidebar_collapsed)
-                    .no_window_drag(),
+                    IconButton::new(&rune_kit_core::shell::SIDEBAR)
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .label(toggle)
+                        .help(toggle)
+                        .shortcut("cmd+b")
+                        .expanded(!s.sidebar_collapsed)
+                        .on_press(State::toggle_sidebar)
+                        .build(kit())
+                        .key("toggle-sidebar")
+                        .no_window_drag(),
                 ),
         )
 }
@@ -466,18 +495,24 @@ fn cancel_job_dialog(s: &State, job: &Job, layer: &mut Vec<El>) {
         )
         .footer(
             row()
-                .gap(6.0)
-                .child(button("keep-job", "Keep job", false, |s| {
-                    s.confirm_cancel = None
-                }))
-                .child(button(
-                    "confirm-cancel",
-                    "Confirm cancellation",
-                    true,
-                    move |s| {
-                        s.confirm_job_cancellation(id);
-                    },
-                )),
+                .gap(8.0)
+                .items_center()
+                .child(
+                    Button::new("Keep job")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut State| s.confirm_cancel = None)
+                        .build(kit())
+                        .key("keep-job"),
+                )
+                .child(
+                    Button::new("Confirm cancellation")
+                        .variant(ButtonVariant::Danger)
+                        .on_press(move |s: &mut State| {
+                            s.confirm_job_cancellation(id);
+                        })
+                        .build(kit())
+                        .key("confirm-cancel"),
+                ),
         )
         .build(kit(), layer);
 }
@@ -576,7 +611,7 @@ fn queue(s: &State) -> El {
             .gap(8.0)
             .items_center()
             .child(
-                SegmentedControl::new(&["Active", "History"], Some(usize::from(s.history_open)))
+                segmented_control(&["Active", "History"], Some(usize::from(s.history_open)))
                     .key("queue-view")
                     .label("Queue view")
                     .segment_key(0, "active-jobs")
@@ -592,7 +627,7 @@ fn queue(s: &State) -> El {
                             s.history_open = false;
                         }
                     })
-                    .build(kit())
+                    .build(segmented_kit())
                     .animated_changes(),
             )
             .child(icon_button(
@@ -748,53 +783,54 @@ fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>) -> El {
             if let Some(other) = other {
                 let waiting = waiting.clone();
                 controls = controls.child(
-                    icon_button_box(format!("{key}-{id}"), format!("{label} #{id}"), icon)
+                    icon_button_box(format!("{label} #{id}"), icon)
                         .disabled(s.queue_busy)
                         .on_press(move |s: &mut State, tx: &mut Tx| {
                             move_waiting_job(s, &waiting, i, other, tx);
-                        }),
+                        })
+                        .build(kit())
+                        .key(format!("{key}-{id}")),
                 );
             }
         }
     }
     if job.status == "paused" {
         controls = controls.child(
-            icon_button(
-                format!("resume-{id}"),
-                format!("Resume job #{id}"),
-                &icons::PLAY,
-                move |s| {
+            icon_button_box(format!("Resume job #{id}"), &icons::PLAY)
+                .disabled(s.queue_busy)
+                .on_press(move |s: &mut State| {
                     s.queue_action(JobAction::Resume(id));
-                },
-            )
-            .disabled(s.queue_busy),
+                })
+                .build(kit())
+                .key(format!("resume-{id}")),
         );
     } else if job.can_pause && interruptible {
         controls = controls.child(
-            icon_button(
-                format!("pause-{id}"),
-                format!("Pause job #{id}"),
-                &icons::PAUSE,
-                move |s| {
+            icon_button_box(format!("Pause job #{id}"), &icons::PAUSE)
+                .disabled(s.queue_busy)
+                .on_press(move |s: &mut State| {
                     s.queue_action(JobAction::Pause(id));
-                },
-            )
-            .disabled(s.queue_busy),
+                })
+                .build(kit())
+                .key(format!("pause-{id}")),
         );
     }
     if interruptible {
+        let id = job.id;
         controls = controls.child(
-            icon_button(
-                format!("cancel-{id}"),
-                format!("Cancel job #{id}"),
-                &icons::CLOSE,
-                move |s| {
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::GhostDanger)
+                .control_size(ControlSize::Regular)
+                .label(format!("Cancel job #{id}"))
+                .help(format!("Cancel job #{id}"))
+                .disabled(s.queue_busy)
+                .on_press(move |s: &mut State| {
                     if s.cancellable_job(id).is_some() {
                         s.confirm_cancel = Some(id);
                     }
-                },
-            )
-            .disabled(s.queue_busy),
+                })
+                .build(kit())
+                .key(format!("cancel-{id}")),
         );
     }
     job_card(s, job, job_content(s, job, Some(controls)))
@@ -940,17 +976,16 @@ fn history_view(s: &State) -> El {
         }
         if let Some(before) = page.next_before_id {
             list = list.child(
-                button(
-                    format!("history-older-{before}"),
-                    if s.history.pending {
-                        "Loading older jobs…"
-                    } else {
-                        "Older jobs"
-                    },
-                    false,
-                    move |s| s.load_history(Some(before)),
-                )
+                Button::new(if s.history.pending {
+                    "Loading older jobs…"
+                } else {
+                    "Older jobs"
+                })
+                .variant(ButtonVariant::Neutral)
                 .disabled(s.history.pending)
+                .on_press(move |s: &mut State| s.load_history(Some(before)))
+                .build(kit())
+                .key(format!("history-older-{before}"))
                 .on_visible(move |s: &mut State, visible, tx| {
                     if visible && s.history.error.is_none() && !s.history.pending {
                         s.load_history(Some(before));
@@ -976,6 +1011,7 @@ fn history_view(s: &State) -> El {
                         "history-search",
                         "Find a title or filename",
                         &s.history_query,
+                        false,
                         |s: &mut State| &mut s.history_query,
                     )
                     .grow(1.0)
@@ -999,6 +1035,62 @@ fn history_filter_dialog(s: &State, layer: &mut Vec<El>) {
     let Some(draft) = s.history_filter_draft else {
         return;
     };
+    const OUTCOMES: [(&str, &str); 4] = [
+        ("", "All"),
+        ("completed", "Completed"),
+        ("failed", "Failed"),
+        ("cancelled", "Cancelled"),
+    ];
+    const KINDS: [(&str, &str); 7] = [
+        ("", "All"),
+        ("upload", "Upload"),
+        ("download", "Download"),
+        ("vmaf", "VMAF"),
+        ("encode", "Encode"),
+        ("rip", "Rip"),
+        ("job", "Other"),
+    ];
+    let outcome_labels = OUTCOMES.map(|(_, label)| label);
+    let outcome_index = OUTCOMES
+        .iter()
+        .position(|(value, _)| *value == draft.outcome)
+        .unwrap_or(0);
+    let mut outcome = segmented_control(&outcome_labels, Some(outcome_index))
+        .key("history-outcome")
+        .label("Outcome")
+        .fit()
+        .on_pick(|s: &mut State, index, _| {
+            if let Some(draft) = &mut s.history_filter_draft {
+                draft.outcome = OUTCOMES[index].0;
+            }
+        });
+    for (index, (value, _)) in OUTCOMES.iter().enumerate() {
+        outcome = outcome.segment_key(index, format!("history-outcome-{value}"));
+    }
+    let outcome = outcome.build(segmented_kit());
+
+    let kind_labels = KINDS.map(|(_, label)| label);
+    let current_kind = KINDS
+        .iter()
+        .find(|(value, _)| *value == draft.kind)
+        .map_or("All", |(_, label)| *label);
+    let kind = Select::new("history-kind", &kind_labels)
+        .label("Job type")
+        .current(Some(current_kind))
+        .appearance(SelectAppearance::Field)
+        .width(210.0)
+        .open_state(&s.history_kind_picker, |s: &mut State| {
+            &mut s.history_kind_picker
+        })
+        .on_choose(|s: &mut State, value: &str, _| {
+            if let Some(draft) = &mut s.history_filter_draft
+                && let Some((id, _)) = KINDS.iter().find(|(_, label)| *label == value)
+            {
+                draft.kind = id;
+            }
+        })
+        .build(kit(), layer);
+
     Dialog::new("history-filter-dialog", "History filters")
         .open(true)
         .width(510.0)
@@ -1008,72 +1100,45 @@ fn history_filter_dialog(s: &State, layer: &mut Vec<El>) {
         .on_close(|s: &mut State| s.history_filter_draft = None)
         .child(
             col()
+                .key("history-filter-body")
                 .padding(16.0)
-                .gap(10.0)
-                .child(body("Outcome"))
-                .child(
-                    row().gap(5.0).children(
-                        [
-                            ("", "All"),
-                            ("completed", "Completed"),
-                            ("failed", "Failed"),
-                            ("cancelled", "Cancelled"),
-                        ]
-                        .map(|(value, label)| {
-                            button(
-                                format!("history-outcome-{value}"),
-                                label,
-                                draft.outcome == value,
-                                move |s| {
-                                    if let Some(draft) = &mut s.history_filter_draft {
-                                        draft.outcome = value;
-                                    }
-                                },
-                            )
-                        }),
-                    ),
-                )
-                .child(body("Job type"))
-                .child(
-                    row().gap(5.0).children(
-                        [
-                            ("", "All"),
-                            ("upload", "Upload"),
-                            ("download", "Download"),
-                            ("vmaf", "VMAF"),
-                            ("encode", "Encode"),
-                            ("rip", "Rip"),
-                            ("job", "Other"),
-                        ]
-                        .map(|(value, label)| {
-                            button(
-                                format!("history-kind-{value}"),
-                                label,
-                                draft.kind == value,
-                                move |s| {
-                                    if let Some(draft) = &mut s.history_filter_draft {
-                                        draft.kind = value;
-                                    }
-                                },
-                            )
-                        }),
-                    ),
-                )
+                .gap(14.0)
+                .child(col().gap(7.0).child(body("Outcome")).child(outcome))
+                .child(col().gap(7.0).child(body("Job type")).child(kind))
                 .child(
                     row()
+                        .key("history-filter-actions")
                         .gap(8.0)
-                        .child(button("history-filters-reset", "Reset", false, |s| {
-                            s.history_filter_draft = Some(crate::state::HistoryFilters::default());
-                        }))
+                        .items_center()
+                        .child(
+                            Button::new("Reset")
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|s: &mut State| {
+                                    s.history_filter_draft =
+                                        Some(crate::state::HistoryFilters::default());
+                                })
+                                .build(kit())
+                                .key("history-filters-reset"),
+                        )
                         .child(el().grow(1.0))
-                        .child(button("history-filters-cancel", "Cancel", false, |s| {
-                            s.history_filter_draft = None
-                        }))
-                        .child(button("history-filters-apply", "Apply", true, |s| {
-                            if let Some(draft) = s.history_filter_draft.take() {
-                                s.history_filters = draft;
-                            }
-                        })),
+                        .child(
+                            Button::new("Cancel")
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(|s: &mut State| s.history_filter_draft = None)
+                                .build(kit())
+                                .key("history-filters-cancel"),
+                        )
+                        .child(
+                            Button::new("Apply")
+                                .variant(ButtonVariant::Submit)
+                                .on_press(|s: &mut State| {
+                                    if let Some(draft) = s.history_filter_draft.take() {
+                                        s.history_filters = draft;
+                                    }
+                                })
+                                .build(kit())
+                                .key("history-filters-apply"),
+                        ),
                 ),
         )
         .build(kit(), layer);
@@ -1228,18 +1293,20 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
         info_line = info_line.child(byte_progress);
     }
     card = card.child(info_line);
-    let mut bar = row().grow(1.0).h(4.0).radius(2.0).fill(theme().bg);
-    if percent > 0.0 {
-        bar = bar
-            .child(el().grow(percent as f32).radius(2.0).fill(job_accent()))
-            .child(el().grow((100.0 - percent) as f32));
-    }
+    let bar = Progress::new(Some((percent / 100.0) as f32))
+        .height(4.0)
+        .color(job_accent())
+        .track_color(theme().bg)
+        .build(kit())
+        .label(job_action(job))
+        .key(format!("job-progress-{}", job.id));
     card = card.child(
         row()
+            .key("job-progress-row")
             .w_full()
             .gap(10.0)
             .items_center()
-            .child(bar)
+            .child(el().grow(1.0).min_w(0.0).child(bar))
             .child(percent_el),
     );
     let remaining = if let Some(seconds) = job.remaining_seconds.filter(|seconds| *seconds > 0.0) {
@@ -1350,28 +1417,14 @@ pub fn job_ring(_s: &State, job: &Job, size: f32) -> El {
     } else {
         job_accent()
     };
-    let center = size / 2.0;
-    let radius = (size / 2.0 - 2.5).max(1.0);
     let width = (size * 0.11).clamp(2.0, 3.5);
-    let track_arc = Path::arc([center, center], radius, 0.0, TAU);
-    let track =
-        Shape::new().stroke_path(&track_arc, width, LineCap::Round, Color::WHITE.alpha(0.12));
-    let mut ring = el()
-        .size(size, size)
-        .role("progressbar")
+    let track = ProgressCircle::new((percent / 100.0) as f32)
+        .size(size)
+        .thickness(width)
+        .color(color)
+        .track_color(Color::WHITE.alpha(0.12))
         .label(format!("{} · {:.0}%", job_action(job), percent))
-        .range_value(percent, 0.0, 100.0)
-        .child(canvas(track).size(size, size).absolute(0.0, 0.0));
-    if percent > 0.0 {
-        let arc = Path::arc(
-            [center, center],
-            radius,
-            -FRAC_PI_2,
-            -FRAC_PI_2 + TAU * (percent as f32 / 100.0).min(1.0),
-        );
-        let fill = Shape::new().stroke_path(&arc, width, LineCap::Round, color);
-        ring = ring.child(canvas(fill).size(size, size).absolute(0.0, 0.0));
-    }
+        .build(kit());
     let inner_size = (size - 9.0).max(16.0);
     let inner = if job.can_pause
         && !job.cleaning_up
@@ -1387,6 +1440,7 @@ pub fn job_ring(_s: &State, job: &Job, size: f32) -> El {
             el().key(format!("job-action-{id}"))
                 .role("button")
                 .label(format!("{label} #{id}"))
+                .help(format!("{label} #{id}"))
                 .focusable(true)
                 .size(inner_size, inner_size)
                 .center()
@@ -1408,12 +1462,15 @@ pub fn job_ring(_s: &State, job: &Job, size: f32) -> El {
             theme().text_secondary,
         ))
     };
-    ring.child(
-        el().size(size, size)
-            .absolute(0.0, 0.0)
-            .center()
-            .child(inner),
-    )
+    el().size(size, size)
+        .key(format!("job-ring-{}", job.id))
+        .child(track)
+        .child(
+            el().size(size, size)
+                .absolute(0.0, 0.0)
+                .center()
+                .child(inner),
+        )
 }
 
 #[cfg(test)]

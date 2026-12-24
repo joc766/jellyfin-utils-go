@@ -343,9 +343,9 @@ mod tests {
             app.key_warnings()
         );
         assert!(
-            app.elements().iter().any(|element| {
-                element.key.as_deref() == Some("version-tag") && element.focused
-            })
+            app.elements()
+                .iter()
+                .any(|element| element.focused && element.path.contains("version-tag"))
         );
         app.key(KeyEvent {
             key: Key::Escape,
@@ -493,7 +493,7 @@ mod tests {
         assert!(
             app.elements()
                 .iter()
-                .any(|node| node.key.as_deref() == Some("library-search") && node.focused)
+                .any(|node| node.focused && node.path.contains("library-search"))
         );
         cmd_key(&mut app, 'b');
         assert!(app.state.sidebar_collapsed);
@@ -548,13 +548,13 @@ mod tests {
         assert!(
             !app.elements()
                 .iter()
-                .any(|node| node.key.as_deref() == Some("library-search") && node.focused)
+                .any(|node| node.focused && node.path.contains("library-search"))
         );
         cmd_key(&mut app, 'f');
         assert!(
             app.elements()
                 .iter()
-                .any(|node| node.key.as_deref() == Some("library-search") && node.focused)
+                .any(|node| node.focused && node.path.contains("library-search"))
         );
         app.key(KeyEvent {
             key: Key::Text("a".into()),
@@ -577,7 +577,7 @@ mod tests {
         assert!(
             !app.elements()
                 .iter()
-                .any(|node| node.key.as_deref() == Some("library-search"))
+                .any(|node| node.path.contains("library-search"))
         );
     }
 
@@ -586,26 +586,26 @@ mod tests {
         let mut app = demo(false);
         assert!(app.find("title-Local drive-Example Movie (1976)").is_some());
         assert!(app.find("title-Jellyfin-Example Movie (1976)").is_some());
-        assert!(app.find("toggle-files-raw").is_none());
-        assert!(app.find("toggle-files-compressed").is_none());
+        assert!(app.find("files-raw-trigger").is_none());
+        assert!(app.find("files-compressed-trigger").is_none());
         click(&mut app, "title-Jellyfin-Example Movie (1976)");
         let project = app.state.project.as_ref().unwrap();
         assert_eq!(project.side, Side::Remote);
         assert!(project.raw_open && project.compressed_open);
         assert!(app.find("file-search").is_none());
         assert!(app.find("not-on-jellyfin").is_none());
-        click(&mut app, "toggle-files-raw");
+        click(&mut app, "files-raw-trigger");
         let project = app.state.project.as_ref().unwrap();
         assert!(!project.raw_open && project.compressed_open);
-        click(&mut app, "toggle-files-compressed");
+        click(&mut app, "files-compressed-trigger");
         let project = app.state.project.as_ref().unwrap();
         assert!(!project.raw_open && !project.compressed_open);
-        click(&mut app, "toggle-files-raw");
+        click(&mut app, "files-raw-trigger");
         let project = app.state.project.as_ref().unwrap();
         assert!(project.raw_open && !project.compressed_open);
         click(&mut app, "back-library");
         assert!(app.state.project.is_none());
-        assert!(app.find("toggle-files-raw").is_none());
+        assert!(app.find("files-raw-trigger").is_none());
         let indicator_x = |app: &Runtime<State>| {
             app.elements()
                 .into_iter()

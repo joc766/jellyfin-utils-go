@@ -1,12 +1,9 @@
 use media_client::{FileCopy, Job, Kind, Quality, Side, Stream, Tag, TitleFile, Tree};
 use rune::tok::type_;
-use rune::{
-    Align, Color, Cursor, Curve, Easing, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el,
-    row, text,
-};
+use rune::{Align, Color, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el, row, text};
 use rune_kit_core::{
-    Badge, Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Menu,
-    MenuItem,
+    Badge, Button, ButtonVariant, Callout, Collapsible, ControlSize, IconButton, IconButtonVariant,
+    Menu, MenuItem,
 };
 
 use crate::icons;
@@ -15,7 +12,7 @@ use crate::player::Preview;
 use crate::state::{Inspection, InspectorSection, Project, State, actions};
 use crate::view::{
     body, button, glyph, heading, icon_button, icon_text_button, interactive, job_ring, kit,
-    load_status, muted, size, theme,
+    load_status, muted, segmented_control, segmented_kit, size, theme,
 };
 
 const INSPECTOR_WIDTH: f32 = 370.0;
@@ -175,21 +172,23 @@ fn page(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
             row()
                 .gap(8.0)
                 .flex_wrap()
-                .child(icon_text_button(
-                    "back-library",
-                    "Back to Library",
-                    &icons::ARROW_LEFT,
-                    false,
-                    State::close_project,
-                ))
+                .child(
+                    Button::new("Back to Library")
+                        .variant(ButtonVariant::Ghost)
+                        .icon(&icons::ARROW_LEFT)
+                        .on_press(State::close_project)
+                        .build(kit())
+                        .key("back-library"),
+                )
                 .child(el().grow(1.0))
-                .child(icon_text_button(
-                    "recheck-files",
-                    "Recheck files",
-                    &icons::REFRESH,
-                    false,
-                    State::refresh_detail,
-                )),
+                .child(
+                    Button::new("Recheck files")
+                        .variant(ButtonVariant::Outline)
+                        .icon(&icons::REFRESH)
+                        .on_press(State::refresh_detail)
+                        .build(kit())
+                        .key("recheck-files"),
+                ),
         )
         .child(scroll.child(files(s, project, layer)))
 }
@@ -333,51 +332,26 @@ fn files(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
 
 fn file_section(s: &State, tree: Tree, open: bool, layer: &mut Vec<El>) -> El {
     let section_key = format!("files-{}", tree.wire());
-    let content_key = format!("{section_key}-content");
-    let pane = col()
-        .key(section_key)
-        .w_full()
-        .padding(14.0)
-        .gap(9.0)
-        .radius(10.0)
-        .fill(theme().control_track)
-        .child(
-            row()
-                .key(format!("toggle-files-{}", tree.wire()))
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .role("button")
-                .label(tree_name(tree))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .expanded(open)
-                .controls(content_key.clone())
-                .on_press(move |s: &mut State| {
-                    if let Some(project) = &mut s.project {
-                        let expanded = match tree {
-                            Tree::Raw => &mut project.raw_open,
-                            Tree::Compressed => &mut project.compressed_open,
-                        };
-                        *expanded = !*expanded;
-                    }
-                })
-                .child(
-                    glyph(
-                        if open {
-                            &icons::CHEVRON_DOWN
-                        } else {
-                            &icons::CHEVRON_RIGHT
-                        },
-                        15.0,
-                        theme().text_secondary,
-                    )
-                    .a11y_hidden(),
-                )
-                .child(heading(tree_name(tree))),
-        );
+    let section = Collapsible::new(tree_name(tree), open)
+        .key(section_key.clone())
+        .ghost()
+        .arrow_start()
+        .arrow_always()
+        .on_toggle(move |s: &mut State| {
+            if let Some(project) = &mut s.project {
+                let expanded = match tree {
+                    Tree::Raw => &mut project.raw_open,
+                    Tree::Compressed => &mut project.compressed_open,
+                };
+                *expanded = !*expanded;
+            }
+        });
     if !open {
-        return pane;
+        return section
+            .build(kit())
+            .padding(14.0)
+            .radius(10.0)
+            .fill(theme().control_track);
     }
     let inventory = s
         .detail
@@ -394,7 +368,7 @@ fn file_section(s: &State, tree: Tree, open: bool, layer: &mut Vec<El>) -> El {
         .filter(|file| file.tree == tree)
         .collect();
     files.sort_by_cached_key(|file| (file_label(s, file).to_lowercase(), file.name.to_lowercase()));
-    let mut content = col().key(content_key).gap(9.0);
+    let mut content = col().key(format!("files-{}-body", tree.wire())).gap(9.0);
     for (side, error) in [(Side::Local, local_error), (Side::Remote, remote_error)] {
         if let Some(error) = error {
             content = content.child(
@@ -412,15 +386,20 @@ fn file_section(s: &State, tree: Tree, open: bool, layer: &mut Vec<El>) -> El {
     {
         content = content.child(muted("No files.").key("empty"));
     }
-    pane.child(content.children(files.into_iter().map(|file| {
-        file_row(
-            s,
-            file,
-            local_error.is_some(),
-            remote_error.is_some(),
-            layer,
-        )
-    })))
+    section
+        .child(content.children(files.into_iter().map(|file| {
+            file_row(
+                s,
+                file,
+                local_error.is_some(),
+                remote_error.is_some(),
+                layer,
+            )
+        })))
+        .build(kit())
+        .padding(14.0)
+        .radius(10.0)
+        .fill(theme().control_track)
 }
 
 fn file_tag(file: &TitleFile) -> Option<&Tag> {
@@ -496,16 +475,21 @@ fn file_row(
         });
     let arrow = direction.map(|side| {
         let id = file.id.clone();
+        let key = format!("transfer-{id}");
         let (label, icon) = if side == Side::Local {
             ("Upload to Jellyfin", &icons::ARROW_RIGHT)
         } else {
             ("Download from Jellyfin", &icons::ARROW_LEFT)
         };
-        icon_button(format!("transfer-{id}"), label, icon, move |s| {
-            s.begin_transfer(&id)
-        })
-        .help(label)
-        .disabled(s.offline)
+        IconButton::new(icon)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Regular)
+            .label(label)
+            .help(label)
+            .disabled(s.offline)
+            .on_press(move |s: &mut State| s.begin_transfer(&id))
+            .build(kit())
+            .key(key)
     });
     col()
         .key(file.id.clone())
@@ -670,6 +654,7 @@ fn copy_actions_menu(
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Small)
         .label("File actions")
+        .help("File actions")
         .expanded(open)
         .on_press(move |s: &mut State| {
             s.open_copy_menu(&press_id, side, origin, None);
@@ -940,7 +925,11 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection], layer: &mut Vec<
                     .color(vmaf_tier(test.score).1)
             },
         );
-        let mut panel = vmaf_section(&info.copy.vmaf);
+        let mut panel = if info.copy.vmaf.is_empty() {
+            col().gap(8.0)
+        } else {
+            vmaf_section(&info.copy.vmaf)
+        };
         if info.side == Side::Local
             && tree == Tree::Compressed
             && info.copy.is_video()
@@ -959,12 +948,15 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection], layer: &mut Vec<
                         .key("vmaf-incompatible"),
                 );
             } else if let Some(job) = jobs.iter().find(|job| task_word(job) == "vmaf") {
-                panel = panel.child(button(
-                    "vmaf-progress",
-                    crate::library::job_text(job),
-                    false,
-                    State::open_queue,
-                ));
+                panel = panel.child(
+                    button(
+                        "vmaf-progress",
+                        crate::library::job_text(job),
+                        false,
+                        State::open_queue,
+                    )
+                    .w_fit(),
+                );
             } else if !jobs.is_empty() {
                 panel = panel.child(
                     muted("Wait for this file’s active job to finish before testing.")
@@ -973,10 +965,13 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection], layer: &mut Vec<
             } else {
                 let copy = info.copy.clone();
                 panel = panel.child(
-                    button("start-vmaf", "Test…", false, move |s| {
-                        s.begin_vmaf(copy.clone())
-                    })
-                    .disabled(s.offline),
+                    Button::new("Test…")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(s.offline)
+                        .on_press(move |s: &mut State| s.begin_vmaf(copy.clone()))
+                        .build(kit())
+                        .key("start-vmaf")
+                        .w_fit(),
                 );
             }
         }
@@ -1162,53 +1157,18 @@ fn inspector_section(info: &Inspection, section: InspectorSection, hint: El, con
         Compression => ("compression", "Compression Settings", &icons::SLIDERS),
     };
     let open = info.section_open(section);
-    let trigger_key = format!("inspector-{key}");
-    let content_key = format!("inspector-{key}-content");
-    let content = col()
-        .key(content_key.clone())
-        .role("region")
-        .labelled_by(trigger_key.clone())
-        .w_full()
-        .shrink_by(0.0)
-        .animated_height_auto(open, Curve::tween(0.16, Easing::EASE_OUT))
-        .child(col().pb(12.0).child(content));
-    col()
-        .key(key)
-        .shrink_by(0.0)
-        .child(inspector_rule())
-        .child(
-            el().role("heading").level(3).child(interactive(
-                row()
-                    .key(trigger_key)
-                    .w_full()
-                    .h(38.0)
-                    .items_center()
-                    .gap(7.0)
-                    .radius(5.0)
-                    .role("button")
-                    .label(label)
-                    .expanded(open)
-                    .controls(content_key)
-                    .focusable(true)
-                    .on_press(move |s: &mut State| s.toggle_inspection_section(section))
-                    .child(
-                        glyph(
-                            if open {
-                                &icons::CHEVRON_DOWN
-                            } else {
-                                &icons::CHEVRON_RIGHT
-                            },
-                            13.0,
-                            theme().text_secondary,
-                        )
-                        .a11y_hidden(),
-                    )
-                    .child(glyph(icon, 15.0, theme().text_secondary).a11y_hidden())
-                    .child(body(label).grow(1.0).min_w(0.0))
-                    .child(hint),
-            )),
-        )
-        .child(if open { content } else { content.inert() })
+    col().key(key).shrink_by(0.0).child(inspector_rule()).child(
+        Collapsible::new(label, open)
+            .key(format!("inspector-{key}"))
+            .ghost()
+            .arrow_start()
+            .arrow_always()
+            .leading(glyph(icon, 15.0, theme().text_secondary).a11y_hidden())
+            .trailing(hint)
+            .on_toggle(move |s: &mut State| s.toggle_inspection_section(section))
+            .child(col().pb(12.0).child(content))
+            .build(kit()),
+    )
 }
 
 fn inspection_tab(tab: &Inspection, width: f32, selected: bool) -> El {
@@ -1249,17 +1209,16 @@ fn inspection_tab(tab: &Inspection, width: f32, selected: bool) -> El {
                 .on_press(move |s: &mut State| s.select_inspection(key.clone()))
                 .child(body(label)),
         ))
-        .child(interactive(
-            el().key(close_id)
-                .role("button")
+        .child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
                 .label(format!("Close {side} · {}", tab.label))
-                .focusable(true)
-                .size(26.0, 26.0)
-                .center()
-                .radius(5.0)
+                .help(format!("Close {side} · {}", tab.label))
                 .on_press(move |s: &mut State| s.close_inspection(&close_key))
-                .child(glyph(&icons::CLOSE, 12.0, theme().text_secondary)),
-        ))
+                .build(kit())
+                .key(close_id),
+        )
 }
 
 fn primary_vmaf(copy: &FileCopy) -> Option<&Quality> {
@@ -1525,31 +1484,37 @@ fn stream_summary(stream: &Stream) -> String {
 }
 
 fn sample_controls(s: &State, info: &Inspection) -> El {
+    const POSITIONS: [u8; 6] = [0, 10, 25, 50, 75, 90];
+    const LABELS: [&str; 6] = ["0%", "10%", "25%", "50%", "75%", "90%"];
     let copy: FileCopy = info.copy.clone();
     let (label, side) = (info.label.clone(), info.side);
+    let selected = POSITIONS
+        .iter()
+        .position(|position| *position == s.position)
+        .unwrap_or(1);
+    let mut positions = segmented_control(&LABELS, Some(selected))
+        .key("sample-position")
+        .label("Sample start")
+        .fit()
+        .on_pick(|s: &mut State, index, _| {
+            s.position = POSITIONS[index];
+        });
+    for (index, position) in POSITIONS.iter().enumerate() {
+        positions = positions.segment_key(index, format!("sample-{position}"));
+    }
     col()
         .gap(5.0)
         .child(muted("Sample start"))
+        .child(positions.build(segmented_kit()))
         .child(
-            row()
-                .gap(4.0)
-                .flex_wrap()
-                .children([0, 10, 25, 50, 75, 90].into_iter().map(|position| {
-                    button(
-                        format!("sample-{position}"),
-                        format!("{position}%"),
-                        s.position == position,
-                        move |s| s.position = position,
-                    )
-                })),
+            Button::new("Play 12s")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::PLAY)
+                .on_press(move |s: &mut State| s.start_preview(label.clone(), side, &copy))
+                .build(kit())
+                .key("play")
+                .w_fit(),
         )
-        .child(row().child(icon_text_button(
-            "play",
-            "Play 12s",
-            &icons::PLAY,
-            false,
-            move |s| s.start_preview(label.clone(), side, &copy),
-        )))
 }
 
 pub fn player(preview: &Preview) -> El {
