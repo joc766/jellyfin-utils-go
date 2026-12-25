@@ -169,26 +169,14 @@ fn page(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
         .min_h(0.0)
         .gap(10.0)
         .child(
-            row()
-                .gap(8.0)
-                .flex_wrap()
-                .child(
-                    Button::new("Back to Library")
-                        .variant(ButtonVariant::Ghost)
-                        .icon(&icons::ARROW_LEFT)
-                        .on_press(State::close_project)
-                        .build(kit())
-                        .key("back-library"),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    Button::new("Recheck files")
-                        .variant(ButtonVariant::Outline)
-                        .icon(&icons::REFRESH)
-                        .on_press(State::refresh_detail)
-                        .build(kit())
-                        .key("recheck-files"),
-                ),
+            row().gap(8.0).flex_wrap().child(
+                Button::new("Back to Library")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(&icons::ARROW_LEFT)
+                    .on_press(State::close_project)
+                    .build(kit())
+                    .key("back-library"),
+            ),
         )
         .child(scroll.child(files(s, project, layer)))
 }
@@ -316,11 +304,65 @@ fn job_location(
 }
 
 fn files(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
+    let checking = !s.detail.stale
+        && s.detail.value.as_ref().is_some_and(|detail| {
+            detail
+                .inventories
+                .iter()
+                .any(|inventory| inventory.checking_copies)
+        });
+    let partial = s.detail.value.as_ref().is_some_and(|detail| {
+        detail
+            .inventories
+            .iter()
+            .any(|inventory| inventory.local_error.is_some() || inventory.remote_error.is_some())
+    });
+    let freshness = if s.detail.pending && s.detail.value.is_some() {
+        Some("Refreshing…".to_owned())
+    } else if let Some(observed) = s.detail.observed {
+        let seconds = observed.elapsed().as_secs();
+        let age = match seconds {
+            0..=59 => "just now".to_owned(),
+            60..=3599 => format!("{}m ago", seconds / 60),
+            _ => format!("{}h ago", seconds / 3600),
+        };
+        let label = if s.detail.stale || partial {
+            "Last full comparison"
+        } else {
+            "Updated"
+        };
+        Some(format!("{label} {age}"))
+    } else {
+        None
+    };
     col()
         .key("files")
         .w_full()
         .gap(10.0)
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .flex_wrap()
+                .child(heading("Files"))
+                .child(el().grow(1.0))
+                .children(freshness.map(muted))
+                .child(
+                    Button::new(if s.detail.error.is_some() || partial {
+                        "Retry"
+                    } else {
+                        "Refresh"
+                    })
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::REFRESH)
+                    .disabled(s.offline || s.detail.pending)
+                    .on_press(State::retry_detail)
+                    .build(kit())
+                    .key("recheck-files"),
+                ),
+        )
         .children(load_status(&s.detail, "file comparison").map(|status| status.key("file-status")))
+        .children(checking.then(|| muted("Verifying matching copies…")))
         .child(file_section(s, Tree::Raw, project.raw_open, layer))
         .child(file_section(
             s,
@@ -381,6 +423,7 @@ fn file_section(s: &State, tree: Tree, open: bool, layer: &mut Vec<El>) -> El {
     }
     if files.is_empty()
         && s.detail.value.is_some()
+        && !s.detail.stale
         && local_error.is_none()
         && remote_error.is_none()
     {
@@ -391,8 +434,8 @@ fn file_section(s: &State, tree: Tree, open: bool, layer: &mut Vec<El>) -> El {
             file_row(
                 s,
                 file,
-                local_error.is_some(),
-                remote_error.is_some(),
+                local_error.is_some() || s.detail.stale,
+                remote_error.is_some() || s.detail.stale,
                 layer,
             )
         })))
@@ -449,7 +492,9 @@ fn file_row(
 ) -> El {
     let label = file_label(s, file);
     let mut row_header = row().gap(6.0).items_center().child(body(&label).grow(1.0));
-    if let Some(copy) = &file.check {
+    if !s.detail.stale
+        && let Some(copy) = &file.check
+    {
         if copy.verified {
             row_header = row_header.child(muted("Verified copy"));
         } else if copy.checking {
@@ -521,18 +566,84 @@ fn location(
     let fill = Color::srgb(fill);
     let border = Color::srgb(border);
     let ink = Color::srgb(ink);
-    let panel = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(10.0)
-        .gap(5.0)
-        .radius(7.0)
-        .fill(fill)
-        .border(1.0, border);
-    let Some(copy) = copy else {
-        return panel
+    let info_key = match side {
+        Side::Local => "info-local",
+        Side::Remote => "info-remote",
+    };
+    let copy_action = copy
+        .as_ref()
+        .map(|copy| (copy.clone(), label.to_owned(), file.id.clone()));
+    let mut job_col = None;
+    let body_col = if let Some(copy) = copy.as_ref() {
+        let jobs = file_jobs(s, file, side);
+        let active_job = jobs.iter().copied().find(|job| job.status != "queued");
+        let queued = jobs.iter().filter(|job| job.status == "queued").count();
+        let mut header = row()
+            .min_h(20.0)
+            .items_center()
+            .gap(6.0)
+            .child(glyph(side_icon, 15.0, ink))
+            .child(body(side.to_string()));
+        if queued > 0 {
+            header = header.child(interactive(
+                crate::view::queued_badge(format!("{queued} queued"))
+                    .key(format!("queued-{side}-{}", file.id))
+                    .role("button")
+                    .label(format!("{queued} queued · Open queue"))
+                    .focusable(true)
+                    .on_press(|s: &mut State| s.open_queue()),
+            ));
+        }
+        let actions_menu = copy_actions_menu(s, file, side, actions::CopyMenuOrigin::Card, layer);
+        header = header.child(el().key("copy-header-spacer").grow(1.0));
+        if let Some(job) = active_job {
+            job_col = Some(
+                col()
+                    .key("copy-active-job")
+                    .items_center()
+                    .gap(2.0)
+                    .pr(10.0)
+                    .child(actions_menu)
+                    .child(job_ring(s, job, 28.0))
+                    .child(muted(task_word(job))),
+            );
+        } else {
+            header = header.child(actions_menu);
+        }
+        let mut facts = row()
+            .key("copy-facts")
+            .min_h(16.0)
+            .gap(6.0)
+            .items_center()
+            .child(muted(size(copy.bytes)).shrink_by(0.0));
+        if let Some(score) = primary_vmaf(copy) {
+            facts = facts.child(vmaf_badge(score).key("copy-vmaf"));
+            let extra = copy.vmaf.len().saturating_sub(1);
+            if extra > 0 {
+                facts = facts.child(muted(format!("+{extra} tests")).key("copy-extra-tests"));
+            }
+        }
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(4.0)
+            .child(header)
+            .child(muted(if copy.name.is_empty() {
+                &file.name
+            } else {
+                &copy.name
+            }))
+            .child(facts)
+    } else {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(4.0)
             .child(
                 row()
+                    .min_h(20.0)
                     .gap(6.0)
                     .items_center()
                     .child(glyph(side_icon, 15.0, ink))
@@ -542,80 +653,23 @@ fn location(
                 "Unavailable"
             } else {
                 "No copy"
-            }));
+            }))
+            .child(row().min_h(16.0))
     };
-    let copy_target = copy.clone();
-    let title = label.to_owned();
-    let info_key = match side {
-        Side::Local => "info-local",
-        Side::Remote => "info-remote",
-    };
-    let jobs = file_jobs(s, file, side);
-    let active_job = jobs.iter().copied().find(|job| job.status != "queued");
-    let queued = jobs.iter().filter(|job| job.status == "queued").count();
-    let mut header = row()
-        .items_center()
-        .gap(6.0)
-        .child(glyph(side_icon, 15.0, ink))
-        .child(body(side.to_string()));
-    if queued > 0 {
-        header = header.child(interactive(
-            crate::view::queued_badge(format!("{queued} queued"))
-                .key(format!("queued-{side}-{}", file.id))
-                .role("button")
-                .label(format!("{queued} queued · Open queue"))
-                .focusable(true)
-                .on_press(|s: &mut State| s.open_queue()),
-        ));
-    }
-    let actions_menu = copy_actions_menu(s, file, side, actions::CopyMenuOrigin::Card, layer);
-    header = header
-        .child(el().key("copy-header-spacer").grow(1.0))
-        .child(actions_menu);
-    let mut facts = row()
-        .key("copy-facts")
-        .gap(6.0)
-        .items_center()
-        .child(muted(size(copy.bytes)).shrink_by(0.0));
-    if let Some(score) = primary_vmaf(copy) {
-        facts = facts.child(vmaf_badge(score).key("copy-vmaf"));
-        let extra = copy.vmaf.len().saturating_sub(1);
-        if extra > 0 {
-            facts = facts.child(muted(format!("+{extra} tests")).key("copy-extra-tests"));
-        }
-    }
-    let body_col = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(4.0)
-        .child(header)
-        .child(muted(if copy.name.is_empty() {
-            &file.name
-        } else {
-            &copy.name
-        }))
-        .child(facts);
     let mut card = row()
         .grow(1.0)
         .min_w(0.0)
-        .padding(10.0)
-        .gap(10.0)
         .items_center()
         .radius(7.0)
         .fill(fill)
         .border(1.0, border)
         .child(body_col);
-    if let Some(job) = active_job {
-        card = card.child(
-            col()
-                .key("copy-active-job")
-                .gap(2.0)
-                .items_center()
-                .child(job_ring(s, job, 28.0))
-                .child(muted(task_word(job))),
-        );
+    if let Some(job_col) = job_col {
+        card = card.child(job_col);
     }
-    let menu_file = file.id.clone();
+    let Some((copy_target, title, menu_file)) = copy_action else {
+        return card.key(info_key);
+    };
     interactive(
         card.key(info_key)
             .role("button")
@@ -671,7 +725,7 @@ fn copy_actions_menu(
     let jobs = [Side::Local, Side::Remote]
         .into_iter()
         .any(|job_side| !file_jobs(s, file, job_side).is_empty());
-    let can_act = !busy && !s.offline && !jobs && s.detail.error.is_none();
+    let can_act = !busy && !s.offline && !jobs && !s.detail.stale && s.detail.error.is_none();
     let label = file_label(s, file);
     let close_id = file.id.clone();
     let mut menu = Menu::new(menu_key)
@@ -967,7 +1021,7 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection], layer: &mut Vec<
                 panel = panel.child(
                     Button::new("Test…")
                         .variant(ButtonVariant::Neutral)
-                        .disabled(s.offline)
+                        .disabled(s.offline || !s.comparison_current(&[Side::Local]))
                         .on_press(move |s: &mut State| s.begin_vmaf(copy.clone()))
                         .build(kit())
                         .key("start-vmaf")

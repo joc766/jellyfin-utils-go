@@ -221,6 +221,13 @@ pub fn load_status<T>(state: &Load<T>, label: &str) -> Option<El> {
                 .child(muted(format!("Loading {label}…"))),
         );
     }
+    if state.stale {
+        return Some(muted(if state.pending {
+            format!("Showing last result · refreshing {label}")
+        } else {
+            format!("Showing last known {label}")
+        }));
+    }
     None
 }
 
@@ -301,6 +308,31 @@ fn sidebar(s: &State) -> El {
         ))
         .child(el().grow(1.0))
         .child(sidebar_web_link(collapsed))
+        .child(connection_indicator(s))
+}
+
+fn connection_indicator(s: &State) -> El {
+    let status = s.connection_status();
+    let color = match status {
+        "Connected" => Color::srgb(0x74c9a6),
+        "Reconnecting" | "Degraded" => Color::srgb(0xe7b66e),
+        "Disconnected" => Color::srgb(0xe58b8b),
+        _ => kit().c.text_muted,
+    };
+    let help = s.connection_error.as_deref().unwrap_or(status);
+    let indicator = row()
+        .key("server-connection")
+        .role("status")
+        .label(status)
+        .help(help)
+        .h(24.0)
+        .items_center()
+        .child(el().w(7.0).h(7.0).radius(4.0).fill(color).a11y_hidden());
+    if s.sidebar_collapsed {
+        indicator.center()
+    } else {
+        indicator.px(8.0).gap(8.0).child(muted(status))
+    }
 }
 
 fn sidebar_button(
@@ -399,12 +431,6 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         chrome.leading
     };
-    let connection = match (&s.connection_error, &s.jobs.error, &s.jobs.value) {
-        _ if s.offline => "Offline demo".into(),
-        (Some(error), _, _) | (_, Some(error), _) => format!("{} · {error}", s.server),
-        (_, _, Some(_)) => format!("Connected · {}", s.server),
-        _ => format!("Connecting · {}", s.server),
-    };
     let mut layer = Vec::new();
     let content = if s.queue_open {
         queue(s)
@@ -432,6 +458,11 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .padding(20.0)
         .gap(14.0)
+        .children(
+            s.connection_error
+                .as_ref()
+                .map(|error| muted(format!("Could not connect: {error}")).key("connection-error")),
+        )
         .child(content);
     let current_job = running.filter(|_| !s.queue_open);
     if let Some(job) = current_job {
@@ -462,7 +493,7 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
                 .min_h(0.0)
                 .grow(1.0)
                 .child(sidebar(s))
-                .child(main.child(muted(connection))),
+                .child(main),
         );
     rune_kit_core::root(root, layer)
 }
@@ -729,7 +760,7 @@ fn waiting_item(s: &State, job: &Job, waiting: &Arc<[u64]>) -> SortableItem {
         return SortableItem::new(id.to_string(), title, card).draggable(false);
     }
     let card = card.pl(44.0);
-    if s.jobs.error.is_some() || job.cleaning_up {
+    if s.jobs.stale || s.jobs.error.is_some() || job.cleaning_up {
         return SortableItem::new(id.to_string(), title, card).draggable(false);
     }
     let grip = interactive(
@@ -761,7 +792,8 @@ fn move_waiting_job(s: &mut State, waiting: &[u64], from: usize, to: usize, tx: 
 }
 
 fn queue_row(s: &State, job: &Job, waiting: &Arc<[u64]>) -> El {
-    if s.jobs.error.is_some()
+    if s.jobs.stale
+        || s.jobs.error.is_some()
         || job.cleaning_up
         || matches!(job.status.as_str(), "pausing" | "cancelling")
     {

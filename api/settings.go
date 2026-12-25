@@ -180,6 +180,9 @@ func (s server) putSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Could not save settings", 500)
 		return
 	}
+	if s.catalog != nil {
+		s.catalog.titleFolders.invalidate()
+	}
 	s.getSettings(w, r)
 }
 

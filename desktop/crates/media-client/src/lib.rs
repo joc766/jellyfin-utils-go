@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
@@ -10,6 +11,59 @@ use serde_json::{Value, json};
 
 pub const DEFAULT_SERVER: &str = "http://jacks-mac-mini:8080";
 pub type Result<T> = std::result::Result<T, String>;
+
+pub type ReadResult<T> = std::result::Result<T, ReadError>;
+
+#[derive(Debug)]
+pub enum ReadError {
+    Transport(String),
+    Timeout(String),
+    Http {
+        status: u16,
+        message: String,
+        retry_after: Option<Duration>,
+    },
+    Decode(String),
+}
+
+impl ReadError {
+    pub fn reached_server(&self) -> bool {
+        matches!(self, Self::Http { .. } | Self::Decode(_))
+    }
+
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Transport(_) | Self::Timeout(_) => Some(Duration::ZERO),
+            Self::Http {
+                status: 408 | 429 | 500 | 502 | 503 | 504,
+                retry_after,
+                ..
+            } => Some(retry_after.unwrap_or_default()),
+            _ => None,
+        }
+    }
+
+    fn transport(error: reqwest::Error) -> Self {
+        let timeout = error.is_timeout();
+        let message = error.without_url().to_string();
+        if timeout {
+            Self::Timeout(message)
+        } else {
+            Self::Transport(message)
+        }
+    }
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(message)
+            | Self::Timeout(message)
+            | Self::Decode(message)
+            | Self::Http { message, .. } => f.write_str(message),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
@@ -219,7 +273,7 @@ impl MissingCopies {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Detail {
     pub inventories: Vec<Inventory>,
     pub files: Vec<TitleFile>,
@@ -242,9 +296,11 @@ pub struct Inventory {
     pub local_error: Option<String>,
     pub remote_error: Option<String>,
     pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub checking_copies: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct TitleFile {
     pub id: String,
     pub tree: Tree,
@@ -255,7 +311,7 @@ pub struct TitleFile {
     pub check: Option<CopyCheck>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Source {
     pub kind: String,
     pub path: Option<String>,
@@ -263,7 +319,7 @@ pub struct Source {
     pub file_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct CopyCheck {
     pub verified: bool,
@@ -497,24 +553,95 @@ impl Client {
     }
 
     async fn get<T: DeserializeOwned>(&self, route: &str, query: &[(&str, &str)]) -> Result<T> {
+        self.read(route, query, 0)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn read<T: DeserializeOwned>(
+        &self,
+        route: &str,
+        query: &[(&str, &str)],
+        attempt: u8,
+    ) -> ReadResult<T> {
+        static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        let result = self.read_response(route, query, id).await;
+        if std::env::var_os("MEDIA_REQUEST_TIMINGS").is_some() {
+            let outcome = match &result {
+                Ok(_) => "ok",
+                Err(ReadError::Transport(_)) => "transport",
+                Err(ReadError::Timeout(_)) => "timeout",
+                Err(ReadError::Http { .. }) => "http",
+                Err(ReadError::Decode(_)) => "decode",
+            };
+            let operation = match route {
+                "jobs" | "library/title" | "library/titles" => route,
+                _ => "api read",
+            };
+            eprintln!(
+                "request={id} operation={operation} attempt={} elapsed_ms={} outcome={outcome}",
+                attempt + 1,
+                started.elapsed().as_millis()
+            );
+        }
+        result
+    }
+
+    async fn read_response<T: DeserializeOwned>(
+        &self,
+        route: &str,
+        query: &[(&str, &str)],
+        id: u64,
+    ) -> ReadResult<T> {
         let response = self
             .http
             .get(self.url(route, query))
+            .header("X-Request-ID", id)
             .timeout(Duration::from_secs(18))
             .send()
             .await
-            .map_err(|e| e.without_url().to_string())?;
-        let response = checked(response).await?;
-        response
-            .json()
-            .await
-            .map_err(|e| format!("Invalid {route} response: {}", e.without_url()))
+            .map_err(ReadError::transport)?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| {
+                    value.parse().ok().map(Duration::from_secs).or_else(|| {
+                        let date = httpdate::parse_http_date(value).ok()?;
+                        Some(date.duration_since(SystemTime::now()).unwrap_or_default())
+                    })
+                });
+            let message = checked(response).await.unwrap_err();
+            return Err(ReadError::Http {
+                status,
+                message,
+                retry_after,
+            });
+        }
+        response.json().await.map_err(|error| {
+            if error.is_decode() {
+                ReadError::Decode("Invalid server response".into())
+            } else {
+                ReadError::transport(error)
+            }
+        })
     }
 
     pub async fn titles(&self, kind: Kind, side: Side) -> Result<Vec<Title>> {
-        self.get(
+        self.read_titles(kind, side, 0)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn read_titles(&self, kind: Kind, side: Side, attempt: u8) -> ReadResult<Vec<Title>> {
+        self.read(
             "library/titles",
             &[("kind", kind.wire()), ("side", side.wire())],
+            attempt,
         )
         .await
     }
@@ -528,13 +655,27 @@ impl Client {
     }
 
     pub async fn compare_title(&self, kind: Kind, folder: &str) -> Result<Detail> {
-        self.get(
+        self.read_comparison(kind, folder, false, 0)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn read_comparison(
+        &self,
+        kind: Kind,
+        folder: &str,
+        fresh: bool,
+        attempt: u8,
+    ) -> ReadResult<Detail> {
+        self.read(
             "library/title",
             &[
                 ("kind", kind.wire()),
                 ("folder", folder),
                 ("compareCopies", "true"),
+                ("freshFolders", if fresh { "true" } else { "false" }),
             ],
+            attempt,
         )
         .await
     }
@@ -849,7 +990,11 @@ impl Client {
     }
 
     pub async fn jobs(&self) -> Result<JobPage> {
-        self.get("jobs", &[]).await
+        self.read_jobs(0).await.map_err(|error| error.to_string())
+    }
+
+    pub async fn read_jobs(&self, attempt: u8) -> ReadResult<JobPage> {
+        self.read("jobs", &[], attempt).await
     }
 
     pub async fn job(&self, id: u64) -> Result<Job> {

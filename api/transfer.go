@@ -47,7 +47,12 @@ type transferPlan struct {
 	Host, User, Destination string
 	Tree, Library           string
 	Files                   []transferFile
+	libraryBase             string
 }
+
+type jellyfinLocationError struct{ message string }
+
+func (e jellyfinLocationError) Error() string { return e.message }
 
 type transferSelection struct {
 	Name, DestinationName, ReplaceRevision string
@@ -84,6 +89,9 @@ func (s server) transferSpec(job transferJob) jobs.Spec {
 		Label: "Transfer · " + job.Folder + " · " + choice.DestinationName,
 		Media: media, Targets: []string{"ssh://" + remote}, ResumeData: data,
 		Run: func(ctx context.Context, emit func(ffmpeg.ProgressState, *makemkv.Progress)) error {
+			if s.catalog != nil {
+				defer s.catalog.titleFolders.invalidate()
+			}
 			return s.sendFile(ctx, job, emit)
 		},
 		Discard: func(ctx context.Context) error {
@@ -228,9 +236,10 @@ func (s server) remoteLocation(rel string) (transferPlan, error) {
 	}
 	if !sshName.MatchString(p.Host) || (p.User != "" && !sshName.MatchString(p.User)) ||
 		!path.IsAbs(base) || base == "/" || strings.ContainsAny(base, "\x00\r\n") {
-		return p, fmt.Errorf("set a Jellyfin SSH host and absolute library base in Settings")
+		return p, jellyfinLocationError{"set a Jellyfin SSH host and absolute library base in Settings"}
 	}
 	p.Destination = path.Join(base, rel)
+	p.libraryBase = base
 	return p, nil
 }
 
@@ -343,9 +352,20 @@ func (p transferPlan) ssh(ctx context.Context, input io.Reader, script string, v
 	return strings.TrimSuffix(string(out), "\n"), nil
 }
 
-const remoteInventory = `
-set -eu
-if [ -L "$1" ] || [ -L "$2" ] || { [ -e "$2" ] && ! [ -d "$2" ]; }; then
+const remoteLibraryBaseCheck = `
+[ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] || { echo 'Jellyfin library base unavailable' >&2; exit 1; }
+`
+
+const remoteInventory = remotePathCheck + remoteLibraryBaseCheck + `
+check_path "$2" "$1"
+parent=${2%/*}
+while [ "$parent" != "$1" ]; do
+  if [ -d "$parent" ] && ! [ -x "$parent" ]; then
+    echo 'Jellyfin library folder unavailable' >&2; exit 1
+  fi
+  parent=${parent%/*}
+done
+if [ -e "$2" ] && ! [ -d "$2" ]; then
   echo 'The configured destination is not a regular library path.' >&2; exit 1
 fi
 if [ -d "$2" ]; then
@@ -355,6 +375,9 @@ fi
 
 func (p transferPlan) remoteFiles(ctx context.Context) ([]transferFile, error) {
 	dir := path.Dir(p.Destination)
+	if p.libraryBase != "" {
+		dir = p.libraryBase
+	}
 	out, err := p.ssh(ctx, nil, remoteInventory, dir, p.Destination)
 	if err != nil {
 		return nil, err

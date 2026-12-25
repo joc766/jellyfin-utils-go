@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use media_client::{
     Catalog, Client, DEFAULT_SERVER, Detail, FileCopy, FileInfo, Job, JobAction, JobPage, Kind,
-    MissingCopies, Movie, Result, Side, Title, TitleFile, Tree,
+    MissingCopies, Movie, ReadError, ReadResult, Result, Side, Title, TitleFile, Tree,
 };
 use rune::{Pixels, TextEdit, Tx, Waker};
 use rune_kit_core::SelectState;
@@ -24,6 +24,8 @@ pub struct Load<T> {
     pub value: Option<T>,
     pub error: Option<String>,
     pub pending: bool,
+    pub stale: bool,
+    pub observed: Option<Instant>,
 }
 
 impl<T> Default for Load<T> {
@@ -32,6 +34,8 @@ impl<T> Default for Load<T> {
             value: None,
             error: None,
             pending: false,
+            stale: false,
+            observed: None,
         }
     }
 }
@@ -45,10 +49,68 @@ impl<T> Load<T> {
     fn finish(&mut self, result: Result<T>) {
         self.pending = false;
         match result {
-            Ok(value) => self.value = Some(value),
-            Err(error) => self.error = Some(error),
+            Ok(value) => {
+                self.value = Some(value);
+                self.observed = Some(Instant::now());
+                self.stale = false;
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.stale = true;
+            }
         }
     }
+}
+
+#[derive(Default)]
+struct Retry {
+    attempt: u8,
+    at: Option<Instant>,
+    not_before: Option<Instant>,
+}
+
+impl Retry {
+    fn settle(&mut self, delay: Option<Duration>, now: Instant, jitter: Duration) {
+        self.at = None;
+        self.not_before = delay.and_then(|delay| now.checked_add(delay));
+        if let Some(delay) = delay
+            && let Some(seconds) = [1, 2, 4, 8].get(self.attempt as usize)
+        {
+            self.at = now.checked_add(delay.max(Duration::from_secs(*seconds) + jitter));
+        }
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        if self.at.is_some_and(|at| now >= at) {
+            self.at = None;
+            self.attempt += 1;
+            return true;
+        }
+        false
+    }
+
+    fn waiting(&self, now: Instant) -> bool {
+        self.at.is_some() || self.not_before.is_some_and(|at| now < at)
+    }
+}
+
+fn settle_retry(retry: &mut Retry, delay: Option<Duration>) {
+    let jitter = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    retry.settle(
+        delay,
+        Instant::now(),
+        Duration::from_millis(u64::from(jitter.subsec_nanos() % 250)),
+    );
+}
+
+struct CachedProject {
+    server: String,
+    kind: Kind,
+    folder: String,
+    detail: Detail,
+    observed: Instant,
 }
 
 #[derive(Default)]
@@ -56,6 +118,7 @@ pub struct Shelf {
     pub titles: Load<Vec<Title>>,
     pub posters: Posters,
     request: Option<JoinHandle<()>>,
+    retry: Retry,
 }
 
 pub struct Project {
@@ -175,13 +238,13 @@ fn job_uses_title(job: &Job, title: &Title, kind: Kind) -> bool {
 }
 
 enum Update {
-    Titles(u64, Kind, Side, Result<Vec<Title>>),
+    Titles(u64, Kind, Side, ReadResult<Vec<Title>>),
     Catalog(u64, Result<Catalog>),
     Missing(u64, Result<HashMap<String, MissingCopies>>),
-    Detail(u64, Result<Detail>),
+    Detail(u64, ReadResult<Detail>),
     Artwork(u64, Option<Pixels>, Option<Pixels>),
     Inspection(String, u64, Result<FileInfo>),
-    Jobs(u64, Result<JobPage>),
+    Jobs(u64, ReadResult<JobPage>),
     JobChange(u64, Result<()>, Result<JobPage>),
     Poster(usize, u64, String, Option<Pixels>),
     QueuePoster(u64, String, Option<Pixels>),
@@ -240,6 +303,7 @@ pub struct State {
     title_generation: u64,
     detail_generation: u64,
     artwork_generation: u64,
+    inspection_generation: u64,
     refresh_project_artwork: bool,
     job_generation: u64,
     job_request: Option<JoinHandle<()>>,
@@ -247,6 +311,17 @@ pub struct State {
     watched: Option<(u64, JoinHandle<()>)>,
     next_jobs: Instant,
     next_library: Instant,
+    next_detail: Instant,
+    detail_retry: Retry,
+    jobs_retry: Retry,
+    next_verification: Option<Instant>,
+    project_cache: VecDeque<CachedProject>,
+    api_reachable: Option<bool>,
+    api_response_at: Option<Instant>,
+    connected_once: bool,
+    recovering: bool,
+    last_recovery: Option<Instant>,
+    refresh_inspector_after_detail: bool,
 }
 
 impl State {
@@ -302,6 +377,7 @@ impl State {
             title_generation: 0,
             detail_generation: 0,
             artwork_generation: 0,
+            inspection_generation: 0,
             refresh_project_artwork: false,
             job_generation: 0,
             job_request: None,
@@ -309,6 +385,17 @@ impl State {
             watched: None,
             next_jobs: Instant::now(),
             next_library: Instant::now(),
+            next_detail: Instant::now(),
+            detail_retry: Retry::default(),
+            jobs_retry: Retry::default(),
+            next_verification: None,
+            project_cache: VecDeque::new(),
+            api_reachable: None,
+            api_response_at: None,
+            connected_once: false,
+            recovering: false,
+            last_recovery: None,
+            refresh_inspector_after_detail: false,
         }
     }
 
@@ -351,34 +438,28 @@ impl State {
     pub fn refresh_library(&mut self) {
         self.next_library = Instant::now() + Duration::from_secs(30);
         self.title_generation += 1;
-        let generation = self.title_generation;
         let kind = self.kind;
         for side in [Side::Local, Side::Remote] {
-            let index = shelf_index(kind, side);
-            if let Some(request) = self.shelves[index].request.take() {
-                request.abort();
-            }
-            let request = self.spawn_request(move |client| async move {
-                Update::Titles(generation, kind, side, client.titles(kind, side).await)
-            });
-            let shelf = &mut self.shelves[index];
-            if request.is_some() {
-                shelf.titles.start();
-            }
-            shelf.request = request;
+            self.shelves[shelf_index(kind, side)].retry = Retry::default();
+            self.load_shelf(side);
         }
-        if let Some(request) = self.catalog_request.take() {
-            request.abort();
+        for request in [&mut self.catalog_request, &mut self.missing_request] {
+            if let Some(task) = request.take() {
+                task.abort();
+            }
         }
-        if kind == Kind::Movie {
+        self.load_library_extras();
+    }
+
+    fn load_library_extras(&mut self) {
+        let generation = self.title_generation;
+        let kind = self.kind;
+        if kind == Kind::Movie && self.catalog_request.is_none() {
             self.catalog_request = self.spawn_request(move |client| async move {
                 Update::Catalog(generation, client.movies().await)
             });
         }
-        if let Some(request) = self.missing_request.take() {
-            request.abort();
-        }
-        if self.local_only {
+        if self.local_only && self.missing_request.is_none() {
             self.missing_request = self.spawn_request(move |client| async move {
                 Update::Missing(generation, client.local_only(kind).await)
             });
@@ -386,20 +467,59 @@ impl State {
                 self.missing.start();
             }
         }
-        self.refresh_detail();
+    }
+
+    fn load_shelf(&mut self, side: Side) {
+        let kind = self.kind;
+        let index = shelf_index(kind, side);
+        if let Some(request) = self.shelves[index].request.take() {
+            request.abort();
+        }
+        let generation = self.title_generation;
+        let attempt = self.shelves[index].retry.attempt;
+        let request = self.spawn_request(move |client| async move {
+            Update::Titles(
+                generation,
+                kind,
+                side,
+                client.read_titles(kind, side, attempt).await,
+            )
+        });
+        let shelf = &mut self.shelves[index];
+        if request.is_some() {
+            shelf.titles.start();
+        }
+        shelf.request = request;
     }
 
     pub fn refresh_detail(&mut self) {
+        self.detail_retry = Retry::default();
+        self.load_detail(false);
+    }
+
+    pub fn retry_detail(&mut self) {
+        self.detail.stale = true;
+        self.detail_retry = Retry::default();
+        self.load_detail(true);
+    }
+
+    fn load_detail(&mut self, fresh: bool) {
         if let Some(task) = self.detail_request.take() {
             task.abort();
         }
+        self.next_verification = None;
+        self.next_detail = Instant::now() + Duration::from_secs(30);
         self.detail_generation += 1;
         let Some(folder) = self.project.as_ref().map(|p| p.title.folder.clone()) else {
             return;
         };
         let (kind, generation) = (self.kind, self.detail_generation);
+        let attempt = self.detail_retry.attempt;
         self.detail_request = self.spawn_request(move |client| async move {
-            Update::Detail(generation, client.compare_title(kind, &folder).await)
+            Update::Detail(
+                generation,
+                client.read_comparison(kind, &folder, fresh, attempt).await,
+            )
         });
         if self.detail_request.is_some() {
             self.detail.start();
@@ -409,6 +529,17 @@ impl State {
     pub fn open_project(&mut self, title: Title, side: Side) {
         self.close_project();
         self.restore_library_scroll = true;
+        if let Some(index) = self.project_cache.iter().position(|cached| {
+            cached.server == self.server
+                && cached.kind == self.kind
+                && cached.folder == title.folder
+        }) {
+            let cached = self.project_cache.remove(index).unwrap();
+            self.detail.value = Some(cached.detail.clone());
+            self.detail.observed = Some(cached.observed);
+            self.detail.stale = true;
+            self.project_cache.push_front(cached);
+        }
         self.project = Some(Project {
             title,
             side,
@@ -469,7 +600,7 @@ impl State {
             shelf.posters.reset();
         }
         self.queue_posters.reset();
-        self.refresh_library();
+        self.refresh_changed_library();
     }
 
     pub fn close_project(&mut self) {
@@ -479,6 +610,7 @@ impl State {
         self.project = None;
         self.refresh_project_artwork = false;
         self.detail = Load::default();
+        self.refresh_inspector_after_detail = false;
         self.artwork_generation += 1;
         if let Some(request) = self.artwork_request.take() {
             request.abort();
@@ -587,8 +719,12 @@ impl State {
     }
 
     pub fn select_inspection(&mut self, key: String) {
-        if self.inspections.iter().any(|info| info.key == key) {
-            self.active_inspection = Some(key);
+        if let Some(info) = self.inspections.iter().find(|info| info.key == key) {
+            let refresh = info.details.stale && self.comparison_current(&[info.side]);
+            self.active_inspection = Some(key.clone());
+            if refresh {
+                self.load_inspection(&key, false);
+            }
         }
     }
 
@@ -638,8 +774,9 @@ impl State {
         if let Some(request) = self.inspections[index].request.take() {
             request.abort();
         }
-        self.inspections[index].generation += 1;
-        let generation = self.inspections[index].generation;
+        self.inspection_generation += 1;
+        let generation = self.inspection_generation;
+        self.inspections[index].generation = generation;
         let side = self.inspections[index].side;
         let copy = self.inspections[index].copy.clone();
         let key = key.to_owned();
@@ -877,8 +1014,9 @@ impl State {
         }
         self.next_jobs = Instant::now() + Duration::from_secs(4);
         let generation = self.job_generation;
+        let attempt = self.jobs_retry.attempt;
         self.job_request = self.spawn_request(move |client| async move {
-            Update::Jobs(generation, client.jobs().await)
+            Update::Jobs(generation, client.read_jobs(attempt).await)
         });
         if self.job_request.is_some() {
             self.jobs.start();
@@ -895,17 +1033,267 @@ impl State {
 
     pub fn refresh_jobs_on_wake(&mut self) {
         self.invalidate_job_request();
+        self.jobs.stale = true;
         if let Some((_, task)) = self.watched.take() {
             task.abort();
         }
         // An in-flight queue action is allowed to finish. Its response will
         // release queue_busy, then poll will fetch a new snapshot.
         self.next_jobs = Instant::now();
+        self.jobs_retry = Retry::default();
         self.refresh_jobs();
     }
 
+    pub fn recover_connection(&mut self) -> bool {
+        let now = Instant::now();
+        if self.offline
+            || self.runtime.is_none()
+            || self
+                .last_recovery
+                .is_some_and(|last| now.duration_since(last) < Duration::from_secs(2))
+        {
+            return false;
+        }
+        self.last_recovery = Some(now);
+        self.recovering = true;
+        self.api_reachable = None;
+        self.api_response_at = None;
+        self.mark_inventory_stale();
+        if let Some(task) = self.artwork_request.take() {
+            task.abort();
+        }
+        self.artwork_generation += 1;
+        self.refresh_project_artwork = self.project.is_some();
+        for info in &mut self.inspections {
+            if let Some(request) = info.request.take() {
+                request.abort();
+            }
+            info.generation += 1;
+            info.details.pending = false;
+            info.details.stale = true;
+        }
+        self.refresh_inspector_after_detail = true;
+        self.refresh_jobs_on_wake();
+        self.refresh_library();
+        self.retry_detail();
+        true
+    }
+
+    pub fn recover_if_overdue(&mut self) -> bool {
+        Instant::now() >= self.next_library && self.recover_connection()
+    }
+
+    fn mark_inventory_stale(&mut self) {
+        for shelf in &mut self.shelves {
+            shelf.titles.stale = true;
+        }
+        self.missing.stale = true;
+        self.detail.stale = true;
+        self.next_verification = None;
+        if !self.actions.busy {
+            self.close_action_dialogs();
+        }
+    }
+
+    pub(super) fn refresh_changed_library(&mut self) {
+        self.project_cache.clear();
+        self.invalidate_current_inventory();
+    }
+
+    pub(super) fn refresh_after_job(&mut self, job: &Job) {
+        let Some(folder) = job_folder(job) else {
+            self.refresh_changed_library();
+            return;
+        };
+        let kind = job.media.as_ref().and_then(|media| {
+            [&media.browse_path, &media.output, &media.input]
+                .into_iter()
+                .filter_map(|path| path.as_deref())
+                .find_map(kind_from_path)
+        });
+        let matches = |title: &str, detail: Option<&Detail>| {
+            title == folder
+                || detail.is_some_and(|detail| {
+                    detail.inventories.iter().any(|inventory| {
+                        inventory.local_folder == folder || inventory.remote_folder == folder
+                    })
+                })
+        };
+        self.project_cache.retain(|cached| {
+            kind.is_some_and(|kind| cached.kind != kind)
+                || !matches(&cached.folder, Some(&cached.detail))
+        });
+        let affected = self.project.as_ref().is_some_and(|project| {
+            kind.is_none_or(|kind| kind == self.kind)
+                && (title_matches(&project.title, folder, None)
+                    || matches(&project.title.folder, self.detail.value.as_ref()))
+        });
+        if affected {
+            self.invalidate_current_inventory();
+        } else if kind.is_none_or(|kind| kind == self.kind) {
+            self.next_library = Instant::now();
+        }
+    }
+
+    fn invalidate_current_inventory(&mut self) {
+        self.detail.stale = true;
+        for side in [Side::Local, Side::Remote] {
+            self.shelves[shelf_index(self.kind, side)].titles.stale = true;
+        }
+        self.missing.stale = true;
+        self.refresh_library();
+        self.refresh_detail();
+    }
+
+    pub fn connection_status(&self) -> &'static str {
+        if self.offline {
+            return "Offline demo";
+        }
+        if self.connection_error.is_some() {
+            return "Disconnected";
+        }
+        match self.api_reachable {
+            Some(true)
+                if [Side::Local, Side::Remote]
+                    .into_iter()
+                    .any(|side| self.shelf(side).titles.error.is_some())
+                    || self.detail.value.as_ref().is_some_and(|detail| {
+                        detail.inventories.iter().any(|inventory| {
+                            inventory.local_error.is_some() || inventory.remote_error.is_some()
+                        })
+                    }) =>
+            {
+                "Degraded"
+            }
+            Some(true) => "Connected",
+            _ if self.recovering || (self.connected_once && self.jobs_retry.at.is_some()) => {
+                "Reconnecting"
+            }
+            Some(false) => "Disconnected",
+            None => "Connecting",
+        }
+    }
+
+    pub fn shelf_current(&self, side: Side) -> bool {
+        let titles = &self.shelf(side).titles;
+        !titles.stale && titles.error.is_none() && titles.value.is_some()
+    }
+
+    pub fn comparison_current(&self, sides: &[Side]) -> bool {
+        self.detail.error.is_none()
+            && !self.detail.stale
+            && self.detail.value.as_ref().is_some_and(|detail| {
+                !detail.inventories.is_empty()
+                    && detail.inventories.iter().all(|inventory| {
+                        sides.iter().all(|side| match side {
+                            Side::Local => inventory.local_error.is_none(),
+                            Side::Remote => inventory.remote_error.is_none(),
+                        })
+                    })
+            })
+    }
+
+    fn observe_read<T>(&mut self, result: &ReadResult<T>, jobs: bool) {
+        if result
+            .as_ref()
+            .err()
+            .is_none_or(|error| error.reached_server())
+        {
+            self.api_reachable = Some(true);
+            self.api_response_at = Some(Instant::now());
+            self.connected_once = true;
+            self.recovering = false;
+        } else if self.api_reachable != Some(true)
+            || (jobs
+                && self
+                    .api_response_at
+                    .is_none_or(|at| at <= self.next_jobs - Duration::from_secs(4)))
+        {
+            if self.api_reachable == Some(true) {
+                self.mark_inventory_stale();
+                self.next_library = Instant::now();
+                self.next_detail = Instant::now();
+            }
+            self.api_reachable = Some(false);
+            self.recovering = false;
+        }
+    }
+
+    fn apply_detail(&mut self, result: ReadResult<Detail>) {
+        self.observe_read(&result, false);
+        let loaded = result.is_ok();
+        let partial = result.as_ref().is_ok_and(|detail| {
+            detail.inventories.iter().any(|inventory| {
+                inventory.local_error.is_some() || inventory.remote_error.is_some()
+            })
+        });
+        let delay = result
+            .as_ref()
+            .err()
+            .and_then(ReadError::retry_after)
+            .or_else(|| {
+                result.as_ref().ok().and_then(|detail| {
+                    detail
+                        .inventories
+                        .iter()
+                        .flat_map(|inventory| [&inventory.local_error, &inventory.remote_error])
+                        .flatten()
+                        .any(|error| !error.starts_with("set a Jellyfin SSH host"))
+                        .then_some(Duration::ZERO)
+                })
+            });
+        settle_retry(&mut self.detail_retry, delay);
+        let previous = self.detail.observed;
+        self.detail
+            .finish(result.map_err(|error| error.to_string()));
+        if partial {
+            self.detail.observed = previous;
+        }
+        if !loaded {
+            return;
+        }
+        if !partial
+            && let (Some(project), Some(detail), Some(observed)) =
+                (&self.project, &self.detail.value, self.detail.observed)
+        {
+            self.detail_retry = Retry::default();
+            self.project_cache.retain(|cached| {
+                cached.server == self.server
+                    && (cached.kind != self.kind || cached.folder != project.title.folder)
+            });
+            self.project_cache.push_front(CachedProject {
+                server: self.server.clone(),
+                kind: self.kind,
+                folder: project.title.folder.clone(),
+                detail: detail.clone(),
+                observed,
+            });
+            self.project_cache.truncate(20);
+        }
+        if !partial
+            && self.detail.value.as_ref().is_some_and(|detail| {
+                detail
+                    .inventories
+                    .iter()
+                    .any(|inventory| inventory.checking_copies)
+            })
+        {
+            self.next_verification = Some(Instant::now() + Duration::from_secs(5));
+        }
+        self.remember_verified_copies();
+        self.refresh_inspection_copies();
+        if self.refresh_inspector_after_detail
+            && self.active_inspection().is_some_and(|info| {
+                info.details.stale && !info.details.pending && self.comparison_current(&[info.side])
+            })
+        {
+            self.refresh_inspector_after_detail = false;
+            self.reload_active_inspection(false);
+        }
+    }
+
     pub fn queue_action(&mut self, action: JobAction) -> bool {
-        if self.queue_busy || self.jobs.error.is_some() {
+        if self.queue_busy || self.jobs.stale || self.jobs.error.is_some() {
             return false;
         }
         let pending_order = match &action {
@@ -938,7 +1326,7 @@ impl State {
     }
 
     pub fn cancellable_job(&self, id: u64) -> Option<&Job> {
-        if self.queue_busy || self.jobs.error.is_some() {
+        if self.queue_busy || self.jobs.stale || self.jobs.error.is_some() {
             return None;
         }
         self.jobs.value.as_ref()?.jobs.iter().find(|job| {
@@ -1040,8 +1428,17 @@ impl State {
                 Update::Titles(generation, kind, side, result)
                     if generation == self.title_generation =>
                 {
+                    self.observe_read(&result, false);
                     let loaded = result.is_ok();
-                    self.shelves[shelf_index(kind, side)].titles.finish(result);
+                    let shelf = &mut self.shelves[shelf_index(kind, side)];
+                    shelf.request = None;
+                    settle_retry(
+                        &mut shelf.retry,
+                        result.as_ref().err().and_then(ReadError::retry_after),
+                    );
+                    shelf
+                        .titles
+                        .finish(result.map_err(|error| error.to_string()));
                     if loaded && kind == self.kind {
                         if side == Side::Local
                             && self.actions.library_menu.as_ref().is_some_and(|menu| {
@@ -1087,17 +1484,15 @@ impl State {
                     }
                 }
                 Update::Catalog(generation, result) if generation == self.title_generation => {
+                    self.catalog_request = None;
                     self.catalog.finish(result);
                 }
                 Update::Detail(generation, result) if generation == self.detail_generation => {
-                    let loaded = result.is_ok();
-                    self.detail.finish(result);
-                    if loaded {
-                        self.remember_verified_copies();
-                        self.refresh_inspection_copies();
-                    }
+                    self.detail_request = None;
+                    self.apply_detail(result);
                 }
                 Update::Missing(generation, result) if generation == self.title_generation => {
+                    self.missing_request = None;
                     self.missing.finish(result);
                 }
                 Update::Artwork(generation, poster, thumb)
@@ -1118,6 +1513,21 @@ impl State {
                     }
                 }
                 Update::Jobs(generation, result) if generation == self.job_generation => {
+                    self.observe_read(&result, true);
+                    if result.is_ok() {
+                        self.jobs_retry = Retry::default();
+                    } else {
+                        settle_retry(
+                            &mut self.jobs_retry,
+                            result.as_ref().err().and_then(ReadError::retry_after),
+                        );
+                        self.next_jobs = self.jobs_retry.at.unwrap_or_else(|| {
+                            let periodic = Instant::now() + Duration::from_secs(30);
+                            self.jobs_retry
+                                .not_before
+                                .map_or(periodic, |at| at.max(periodic))
+                        });
+                    }
                     // Rune keeps the source index from the start of the gesture.
                     if self.queue_sortable.is_held() || self.queue_sortable.is_active() {
                         match &result {
@@ -1135,7 +1545,7 @@ impl State {
                             _ => {}
                         }
                     }
-                    self.apply_jobs(result);
+                    self.apply_jobs(result.map_err(|error| error.to_string()));
                 }
                 Update::JobChange(generation, result, snapshot) => {
                     if self.pending_queue_order.take().is_some() {
@@ -1202,12 +1612,43 @@ impl State {
             changed = true;
         }
         if self.runtime.is_some() {
-            if Instant::now() >= self.next_jobs && !self.jobs.pending && !self.queue_busy {
+            let now = Instant::now();
+            if now >= self.next_jobs && !self.jobs.pending && !self.queue_busy {
+                if !self.jobs_retry.advance(now) {
+                    self.jobs_retry = Retry::default();
+                }
                 self.refresh_jobs();
                 changed = true;
             }
-            if Instant::now() >= self.next_library {
-                self.refresh_library();
+            let library_due = now >= self.next_library;
+            if library_due {
+                self.next_library = now + Duration::from_secs(30);
+                self.load_library_extras();
+            }
+            for side in [Side::Local, Side::Remote] {
+                let shelf = &mut self.shelves[shelf_index(self.kind, side)];
+                if shelf.retry.advance(now) {
+                    self.load_shelf(side);
+                    changed = true;
+                } else if library_due && !shelf.retry.waiting(now) && !shelf.titles.pending {
+                    shelf.retry = Retry::default();
+                    self.load_shelf(side);
+                    changed = true;
+                }
+            }
+            if self.detail_retry.advance(now) {
+                self.load_detail(true);
+                changed = true;
+            } else if self.project.is_some()
+                && !self.detail.pending
+                && !self.detail_retry.waiting(now)
+                && (now >= self.next_detail
+                    || (!self.queue_open
+                        && self.preview.is_none()
+                        && self.api_reachable == Some(true)
+                        && self.next_verification.is_some_and(|at| now >= at)))
+            {
+                self.refresh_detail();
                 changed = true;
             }
             tx.wake_after(Duration::from_secs(1));
@@ -1302,6 +1743,7 @@ impl State {
                 local_error: None,
                 remote_error: None,
                 fingerprint: Some("demo".into()),
+                checking_copies: false,
             }],
             files: vec![TitleFile {
                 id: "compressed/example".into(),
@@ -1368,6 +1810,99 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Mods};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn retry_budget_is_bounded_and_respects_server_delay() {
+        let mut retry = Retry::default();
+        let mut now = Instant::now();
+        let jitter = Duration::from_millis(125);
+        for seconds in [1, 2, 4, 8] {
+            retry.settle(Some(Duration::ZERO), now, jitter);
+            assert!(!retry.advance(now + Duration::from_secs(seconds)));
+            now += Duration::from_secs(seconds) + jitter;
+            assert!(retry.advance(now));
+        }
+        let delay = Duration::from_secs(90);
+        retry.settle(Some(delay), now, jitter);
+        assert!(retry.at.is_none());
+        assert!(retry.waiting(now + Duration::from_secs(30)));
+        assert!(!retry.waiting(now + delay));
+        let permanent = ReadError::Http {
+            status: 403,
+            message: "Forbidden".into(),
+            retry_after: None,
+        };
+        retry.settle(permanent.retry_after(), now, jitter);
+        assert!(!retry.waiting(now));
+    }
+
+    #[test]
+    fn project_reopen_and_wake_revalidate_without_trusting_old_comparisons() {
+        let mut state = State::new();
+        state.fixture_project();
+        state.offline = false;
+        let detail = state.detail.value.as_ref().unwrap().clone();
+        let title = state.project.as_ref().unwrap().title.clone();
+        state.apply_detail(Ok(detail.clone()));
+        state.close_project();
+        state.open_project(
+            Title {
+                folder: "Another movie".into(),
+                ..Title::default()
+            },
+            Side::Local,
+        );
+        assert!(state.detail.value.is_none());
+        state.open_project(title, Side::Local);
+        assert!(state.detail.value.is_some());
+        assert!(state.detail.stale);
+        assert!(!state.comparison_current(&[Side::Local, Side::Remote]));
+
+        state.client = Some(Client::new("http://127.0.0.1:8080").unwrap());
+        state.runtime = Some(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        state.waker = Some(std::sync::Arc::new(|| {}));
+        let old_request = state.detail_generation;
+        assert!(state.recover_connection());
+        assert!(!state.recover_connection(), "resume events should coalesce");
+        assert!(state.shelf(Side::Local).titles.pending);
+        assert!(state.detail.pending && state.detail.stale);
+        state
+            .send
+            .send(Update::Detail(old_request, Ok(detail.clone())))
+            .unwrap();
+        state.poll(0.0, &mut Tx::default());
+        assert!(state.detail.pending && state.detail.stale);
+
+        let mut partial = detail.clone();
+        partial.inventories[0].remote_error = Some("Jellyfin unreachable".into());
+        partial.files[0].remote = None;
+        let last_comparison = state.detail.observed;
+        state
+            .send
+            .send(Update::Detail(state.detail_generation, Ok(partial)))
+            .unwrap();
+        state.poll(0.0, &mut Tx::default());
+        assert_eq!(state.connection_status(), "Degraded");
+        assert_eq!(state.detail.observed, last_comparison);
+        assert!(state.comparison_current(&[Side::Local]));
+        assert!(!state.comparison_current(&[Side::Remote]));
+        assert!(state.detail_retry.at.is_some());
+
+        state.detail_retry.at = Some(Instant::now());
+        state.poll(0.0, &mut Tx::default());
+        assert!(state.detail.pending);
+        state
+            .send
+            .send(Update::Detail(state.detail_generation, Ok(detail)))
+            .unwrap();
+        state.poll(0.0, &mut Tx::default());
+        assert!(state.comparison_current(&[Side::Local, Side::Remote]));
+        assert_eq!(state.detail_retry.attempt, 0);
+    }
 
     fn queue_fixture() -> (State, TcpListener) {
         let runtime = Runtime::new().unwrap();
@@ -1571,7 +2106,10 @@ mod tests {
         assert!(state.watched.is_none(), "wake drops the old stream");
         state
             .send
-            .send(Update::Jobs(old_request, Err("stale".into())))
+            .send(Update::Jobs(
+                old_request,
+                Err(ReadError::Transport("stale".into())),
+            ))
             .unwrap();
         state.poll(0.0, &mut Tx::default());
         assert!(state.jobs.pending);

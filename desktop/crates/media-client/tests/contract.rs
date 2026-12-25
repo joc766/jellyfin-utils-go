@@ -1,8 +1,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use media_client::{Client, FileCopy, Inventory, JobAction, Kind, Side, Tree};
+use media_client::{Client, FileCopy, Inventory, JobAction, Kind, ReadError, Side, Tree};
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde_json::{Value, json};
 
@@ -43,6 +43,61 @@ fn job_posts_fall_back_to_the_cached_title_poster() {
 }
 
 #[tokio::test]
+async fn library_reads_report_retry_delay_and_distinguish_invalid_responses() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let server = std::thread::spawn(move || {
+        let date = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(120));
+        for (status, headers, body) in [
+            (
+                "503 Service Unavailable",
+                format!("Retry-After: {date}\r\n"),
+                "Storage starting",
+            ),
+            ("200 OK", String::new(), "{broken"),
+            ("200 OK", String::new(), "[]"),
+        ] {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = BufReader::new(stream);
+            let mut headers_read = String::new();
+            while !headers_read.ends_with("\r\n\r\n") {
+                assert_ne!(request.read_line(&mut headers_read).unwrap(), 0);
+            }
+            assert!(headers_read.starts_with("GET /api/v1/library/titles?kind=movie&side=remote "));
+            assert!(
+                headers_read
+                    .to_ascii_lowercase()
+                    .contains("\r\nx-request-id: ")
+            );
+            write!(request.get_mut(), "HTTP/1.1 {status}\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let unavailable = client
+        .read_titles(Kind::Movie, Side::Remote, 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(unavailable, ReadError::Http { status: 503, .. }));
+    assert!(unavailable.retry_after().unwrap() >= Duration::from_secs(115));
+    let invalid = client
+        .read_titles(Kind::Movie, Side::Remote, 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(invalid, ReadError::Decode(_)));
+    assert!(invalid.retry_after().is_none());
+    assert!(
+        client
+            .read_titles(Kind::Movie, Side::Remote, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.join().unwrap();
+}
+
+#[tokio::test]
 async fn desktop_submits_revision_pinned_actions_to_v1() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -57,6 +112,7 @@ async fn desktop_submits_revision_pinned_actions_to_v1() {
     let remote = copy("compressed", "Film - Jellyfin.mkv", "remote-rev");
     let raw = copy("raw", "Film.mkv", "raw-rev");
     let inventory = Inventory {
+        checking_copies: false,
         tree: Tree::Compressed,
         local_folder: folder.into(),
         remote_folder: folder.into(),

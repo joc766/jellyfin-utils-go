@@ -4,8 +4,10 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"os"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,16 +68,42 @@ func (s server) titleDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	localTitles, _ := s.localLibraryTitles(kind, false)
-	remotePlan, remoteErr := s.remoteLocation("")
-	var remoteTitles map[string]libraryTitle
-	if remoteErr == nil {
-		remoteTitles, remoteErr = remotePlan.remoteLibraryTitles(ctx, kind)
-	}
-	mergeLibraryTitles(localTitles)
-	mergeLibraryTitles(remoteTitles)
-	local := matchingLibraryTitle(localTitles, folder)
-	remote := matchingLibraryTitle(remoteTitles, folder)
+	started := time.Now()
+	requestID, _ := strconv.ParseUint(r.Header.Get("X-Request-ID"), 10, 64)
+	var lookupElapsed, catalogElapsed time.Duration
+	var inventoryElapsed [2]time.Duration
+	outcome := "failed"
+	defer func() {
+		log.Printf("title comparison request=%d elapsed=%s folders=%s raw=%s compressed=%s catalog=%s outcome=%s",
+			requestID, time.Since(started), lookupElapsed, inventoryElapsed[0], inventoryElapsed[1], catalogElapsed, outcome)
+	}()
+	fresh := query.Get("freshFolders") == "true"
+	var local, remote libraryTitle
+	var localErr, remoteErr error
+	var cachedRemote bool
+	var lookup sync.WaitGroup
+	lookup.Go(func() {
+		titles, cached, err := s.localTitleFolders(ctx, kind, false, fresh)
+		local = matchingLibraryTitle(titles, folder)
+		if cached && (local.Folder == "" || s.titleFolderMissing(kind, local)) {
+			titles, _, err = s.localTitleFolders(ctx, kind, false, true)
+			local = matchingLibraryTitle(titles, folder)
+		}
+		localErr = err
+	})
+	lookup.Go(func() {
+		titles, cached, err := s.remoteTitleFolders(ctx, kind, fresh)
+		remote = matchingLibraryTitle(titles, folder)
+		cachedRemote = cached
+		if cached && remote.Folder == "" {
+			titles, _, err = s.remoteTitleFolders(ctx, kind, true)
+			remote = matchingLibraryTitle(titles, folder)
+			cachedRemote = false
+		}
+		remoteErr = err
+	})
+	lookup.Wait()
+	lookupElapsed = time.Since(started)
 	details := titleDetails{Kind: kind, Folder: folder, Files: []titleFile{}, Inventories: []titleInventory{
 		chooseTitleInventory("raw", folder, local.RawFolder, remote.RawFolder),
 		chooseTitleInventory("compressed", folder, local.CompressedFolder, remote.CompressedFolder),
@@ -99,24 +127,65 @@ func (s server) titleDetail(w http.ResponseWriter, r *http.Request) {
 	var previews [2]transferPreview
 	var inventoryErrors [2]error
 	var pending sync.WaitGroup
-	for i, inventory := range details.Inventories {
+	previewTree := func(i int, inventory titleInventory) {
 		pending.Go(func() {
-			p, localErr, remoteLookupErr := s.transferInventory(inventory.LocalFolder, inventory.RemoteFolder, inventory.Tree, kind)
+			started := time.Now()
+			defer func() { inventoryElapsed[i] += time.Since(started) }()
+			p, localInventoryErr, remoteLookupErr := s.transferInventory(inventory.LocalFolder, inventory.RemoteFolder, inventory.Tree, kind)
+			if localErr != nil {
+				localInventoryErr = localErr
+			}
 			if remoteErr != nil {
 				remoteLookupErr = remoteErr
 			}
-			previews[i], inventoryErrors[i] = s.previewTransfer(ctx, p, inventory.LocalFolder, inventory.RemoteFolder, localErr, remoteLookupErr, query.Get("compareCopies") == "true")
+			previews[i], inventoryErrors[i] = s.previewTransfer(ctx, p, inventory.LocalFolder, inventory.RemoteFolder, localInventoryErr, remoteLookupErr, query.Get("compareCopies") == "true")
 		})
 	}
+	for i, inventory := range details.Inventories {
+		previewTree(i, inventory)
+	}
 	pending.Wait()
+	// An empty listing for a previously present folder may be an external rename.
+	if cachedRemote && slices.ContainsFunc(details.Inventories, func(inventory titleInventory) bool {
+		i := 0
+		if inventory.Tree == "compressed" {
+			i = 1
+		}
+		return inventory.RemotePresent && previews[i].RemoteError == "" && len(previews[i].Existing) == 0
+	}) {
+		started := time.Now()
+		titles, _, err := s.remoteTitleFolders(ctx, kind, true)
+		lookupElapsed += time.Since(started)
+		remoteErr = err
+		remote = matchingLibraryTitle(titles, folder)
+		for i, previous := range details.Inventories {
+			localFolder, remoteFolder := local.RawFolder, remote.RawFolder
+			if previous.Tree == "compressed" {
+				localFolder, remoteFolder = local.CompressedFolder, remote.CompressedFolder
+			}
+			next := chooseTitleInventory(previous.Tree, folder, localFolder, remoteFolder)
+			next.Cleanup = previous.Cleanup
+			details.Inventories[i] = next
+			if err != nil || next.RemoteFolder != previous.RemoteFolder {
+				previewTree(i, next)
+			}
+		}
+		pending.Wait()
+	}
+	catalogStarted := time.Now()
+	outcome = "ok"
 	for i, preview := range previews {
 		if err := inventoryErrors[i]; err != nil {
+			outcome = "failed"
 			log.Printf("preview title details: %v", err)
 			http.Error(w, "Could not read title details", http.StatusInternalServerError)
 			return
 		}
 		inventory := &details.Inventories[i]
 		inventory.LocalError, inventory.RemoteError = preview.LocalError, preview.RemoteError
+		if inventory.LocalError != "" || inventory.RemoteError != "" {
+			outcome = "partial"
+		}
 		inventory.CheckingCopies = slices.ContainsFunc(preview.Renamed, func(check uploadMatch) bool { return check.Checking })
 		if preview.LocalError == "" && preview.RemoteError == "" {
 			inventory.Fingerprint = preview.Fingerprint
@@ -125,13 +194,30 @@ func (s server) titleDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	compressedFolder := details.Inventories[1].LocalFolder
 	recorded, err := s.catalog.recordedSources(kind, compressedFolder, previews[1].Files, previews[0].Encoded)
+	catalogElapsed = time.Since(catalogStarted)
 	if err != nil {
+		outcome = "failed"
 		log.Printf("read title encode lineage: %v", err)
 		http.Error(w, "Could not load encode sources", http.StatusInternalServerError)
 		return
 	}
 	details.linkSources(recorded, previews[1].RawSources)
 	respond(w, details)
+}
+
+func (s server) titleFolderMissing(kind string, title libraryTitle) bool {
+	for tree, folder := range map[string]string{"raw": title.RawFolder, "compressed": title.CompressedFolder} {
+		if folder != "" {
+			dir, err := s.path(path.Join(tree, kind, folder))
+			if err == nil {
+				_, err = os.Stat(dir)
+			}
+			if os.IsNotExist(err) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func chooseTitleInventory(tree, fallback, local, remote string) titleInventory {

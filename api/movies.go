@@ -108,6 +108,9 @@ func (m *movie) file(raw string) *movieFile {
 }
 
 func (s server) recordMove(input, output, revision string) {
+	if s.catalog != nil {
+		s.catalog.titleFolders.invalidate()
+	}
 	s.moveRawTitle(input, output, revision)
 	folder := folderFor(input)
 	if s.catalog == nil || folder == "" {
@@ -135,6 +138,9 @@ func (s server) recordMove(input, output, revision string) {
 }
 
 func (s server) recordOutput(media *jobs.Media) {
+	if s.catalog != nil {
+		s.catalog.titleFolders.invalidate()
+	}
 	if s.catalog == nil || media == nil {
 		return
 	}

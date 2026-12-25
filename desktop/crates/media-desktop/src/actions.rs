@@ -191,12 +191,16 @@ pub(crate) struct Cleanup {
 }
 
 pub(crate) fn project_cleanup_targets(s: &State) -> Vec<CleanupTarget> {
+    if s.detail.stale || s.detail.error.is_some() {
+        return Vec::new();
+    }
     let Some(detail) = &s.detail.value else {
         return Vec::new();
     };
     detail
         .inventories
         .iter()
+        .filter(|inventory| inventory.local_error.is_none())
         .filter_map(|inventory| {
             let cleanup = inventory.cleanup.as_ref()?;
             (cleanup.status == CleanupStatus::Empty && !inventory.local_folder.is_empty()).then(
@@ -406,6 +410,9 @@ fn artwork_primary_kind(s: &State, artwork: &Artwork) -> ArtworkPrimary {
 }
 
 pub fn transfer_side(state: &State, file: &TitleFile, inventory: &Inventory) -> Option<Side> {
+    if state.detail.stale || state.detail.error.is_some() {
+        return None;
+    }
     if inventory.fingerprint.is_none()
         || inventory.local_error.is_some()
         || inventory.remote_error.is_some()
@@ -464,7 +471,7 @@ impl Transfer {
     }
 
     fn can_submit(&self, state: &State) -> bool {
-        if state.actions.busy || state.detail.error.is_some() {
+        if state.actions.busy || state.detail.stale || state.detail.error.is_some() {
             return false;
         }
         let Some(detail) = &state.detail.value else {
@@ -629,9 +636,9 @@ impl State {
         if self.actions.busy || self.actions.delete.is_some() || self.actions.cleanup.is_some() {
             return;
         }
-        if self.offline {
+        if self.offline || !self.comparison_current(&[side]) {
             self.notify(
-                "Connect to the media server before deleting files.".into(),
+                "Refresh this file’s inventory before deleting.".into(),
                 true,
                 None,
             );
@@ -704,11 +711,35 @@ impl State {
         if self.offline
             || self.actions.busy
             || delete.error.is_some()
+            || !self.comparison_current(&[Side::Local, Side::Remote])
             || (!delete.backup.verified() && !delete.acknowledged)
         {
             return;
         }
         let (side, copy) = (delete.side, delete.copy.clone());
+        if !self
+            .detail
+            .value
+            .iter()
+            .flat_map(|detail| &detail.files)
+            .any(|file| {
+                let current = match side {
+                    Side::Local => &file.local,
+                    Side::Remote => &file.remote,
+                };
+                current.as_ref().is_some_and(|current| {
+                    current.path == copy.path && current.revision == copy.revision
+                }) && (delete.acknowledged || delete_backup(self, file, side).verified())
+                    && [Side::Local, Side::Remote]
+                        .into_iter()
+                        .all(|side| crate::project::file_jobs(self, file, side).is_empty())
+            })
+        {
+            if let Some(delete) = &mut self.actions.delete {
+                delete.error = Some("File comparison changed. Refresh before deleting.".into());
+            }
+            return;
+        }
         self.actions.busy = self
             .spawn_request(move |client| async move {
                 Update::Action(ActionUpdate::Deleted(client.delete_file(side, &copy).await))
@@ -721,7 +752,7 @@ impl State {
             return;
         }
         self.actions.delete = None;
-        self.refresh_library();
+        self.retry_detail();
     }
 
     pub fn begin_cleanup_project(&mut self) {
@@ -774,7 +805,7 @@ impl State {
             return;
         }
         self.actions.library_menu = None;
-        if self.offline {
+        if self.offline || !self.shelf_current(Side::Local) {
             self.notify(
                 "Connect to the media server before removing folders.".into(),
                 true,
@@ -850,7 +881,7 @@ impl State {
                     project_cleanup_targets(self)
                 }
             }
-            CleanupOrigin::Library => self
+            CleanupOrigin::Library if self.shelf_current(Side::Local) => self
                 .shelf(Side::Local)
                 .titles
                 .value
@@ -859,6 +890,7 @@ impl State {
                 .find(|title| title.folder == cleanup.folder)
                 .filter(|title| self.active_title_job(title, cleanup.kind).is_none())
                 .map_or_else(Vec::new, |title| title_cleanup_targets(title, cleanup.kind)),
+            CleanupOrigin::Library => Vec::new(),
         };
         if current.is_empty() || current != cleanup.targets {
             if let Some(cleanup) = &mut self.actions.cleanup {
@@ -890,7 +922,8 @@ impl State {
             return;
         }
         self.actions.cleanup = None;
-        self.refresh_library();
+        self.reload_library();
+        self.retry_detail();
     }
 
     fn cleanup_keeps_project(&self, cleanup: &Cleanup) -> bool {
@@ -923,6 +956,9 @@ impl State {
     }
 
     pub fn begin_tag(&mut self, file: FileCopy) {
+        if !self.comparison_current(&[Side::Local]) {
+            return;
+        }
         self.actions.edit = Some(TagEdit {
             value: TextEdit::new(
                 file.tag
@@ -935,6 +971,9 @@ impl State {
     }
 
     fn save_tag(&mut self) {
+        if !self.comparison_current(&[Side::Local]) {
+            return;
+        }
         let Some(edit) = &self.actions.edit else {
             return;
         };
@@ -1029,6 +1068,9 @@ impl State {
     }
 
     pub fn begin_vmaf(&mut self, output: FileCopy) {
+        if !self.comparison_current(&[Side::Local]) {
+            return;
+        }
         let Some(detail) = &self.detail.value else {
             return;
         };
@@ -1065,6 +1107,9 @@ impl State {
     }
 
     fn submit_vmaf(&mut self) {
+        if !self.comparison_current(&[Side::Local]) {
+            return;
+        }
         let Some(test) = &self.actions.vmaf else {
             return;
         };
@@ -1483,7 +1528,7 @@ impl State {
             "failed" => self.notify(format!("Failed {action} · {title}"), true, Some(job.id)),
             _ => {}
         }
-        self.refresh_library();
+        self.refresh_after_job(job);
         if let Some(history) = &mut self.history.value {
             match history
                 .jobs
@@ -1537,7 +1582,7 @@ impl State {
                             info.copy.revision.clear();
                         }
                         self.close_action_dialogs();
-                        self.refresh_library();
+                        self.refresh_changed_library();
                         self.notify("Version tag saved".into(), false, None);
                     }
                     Ok(Change::Queued(message, submission)) => {
@@ -1602,7 +1647,8 @@ impl State {
                     Err(error) => {
                         // A failed review must never be reused to retry an uncertain write.
                         self.close_action_dialogs();
-                        self.refresh_detail();
+                        self.refresh_changed_library();
+                        self.invalidate_job_request();
                         self.refresh_jobs();
                         self.notify(error, true, None);
                     }
@@ -1660,7 +1706,7 @@ impl State {
                         let key = format!("{}:{}", delete.side, delete.copy.path);
                         self.close_inspection(&key);
                         self.apply_deleted_copy(delete.side, &delete.copy.path);
-                        self.refresh_library();
+                        self.refresh_changed_library();
                         let location = if delete.side == Side::Local {
                             "local file"
                         } else {
@@ -1673,6 +1719,7 @@ impl State {
                         );
                     }
                     Err(error) => {
+                        self.refresh_changed_library();
                         if let Some(delete) = &mut self.actions.delete {
                             delete.error = Some(error);
                         }
@@ -1691,7 +1738,7 @@ impl State {
                         if cleanup.origin == CleanupOrigin::Project && !keep_project {
                             self.close_project();
                         }
-                        self.refresh_library();
+                        self.refresh_changed_library();
                         let message = if count == 1 {
                             "Removed empty local folder".to_owned()
                         } else {
@@ -1700,6 +1747,7 @@ impl State {
                         self.notify(format!("{message} · {}", cleanup.label), false, None);
                     }
                     Err(error) => {
+                        self.refresh_changed_library();
                         if let Some(cleanup) = &mut self.actions.cleanup {
                             cleanup.error = Some(error);
                         }
@@ -1745,6 +1793,7 @@ impl State {
             return;
         };
         let mut reload = Vec::new();
+        let mut closed = Vec::new();
         for info in &mut self.inspections {
             let copy = detail
                 .files
@@ -1760,10 +1809,25 @@ impl State {
                     reload.push(info.key.clone());
                 }
                 info.copy = copy.clone();
+            } else if detail.inventories.iter().any(|inventory| {
+                info.copy
+                    .path
+                    .starts_with(&format!("{}/", inventory.tree.wire()))
+                    && match info.side {
+                        Side::Local => inventory.local_error.is_none(),
+                        Side::Remote => inventory.remote_error.is_none(),
+                    }
+            }) {
+                closed.push(info.key.clone());
+            } else {
+                info.details.stale = true;
             }
         }
         for key in reload {
             self.load_inspection(&key, false);
+        }
+        for key in closed {
+            self.close_inspection(&key);
         }
     }
 
@@ -1805,6 +1869,7 @@ pub fn tag_control(s: &State, file: &FileCopy) -> El {
         .child(body(value))
         .child(
             icon_button_box("Edit version tag", &icons::PENCIL)
+                .disabled(!s.comparison_current(&[Side::Local]))
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     s.begin_tag(file.clone());
                     tx.focus("version-tag", false);
@@ -3017,7 +3082,10 @@ fn delete_dialog(s: &State, delete: &Delete, layer: &mut Vec<El>) {
                     ButtonVariant::Danger
                 })
                 .icon(&icons::TRASH)
-                .disabled(busy || (!delete.backup.verified() && !delete.acknowledged))
+                .disabled(
+                    busy || !s.comparison_current(&[Side::Local, Side::Remote])
+                        || (!delete.backup.verified() && !delete.acknowledged),
+                )
                 .on_press(State::confirm_delete)
                 .build(kit())
                 .key("delete-confirm"),
@@ -4066,6 +4134,7 @@ mod tests {
                 local_error: None,
                 remote_error: None,
                 fingerprint: Some("raw-review".into()),
+                checking_copies: false,
             },
             Inventory {
                 tree: Tree::Compressed,
@@ -4080,6 +4149,7 @@ mod tests {
                 local_error: None,
                 remote_error: None,
                 fingerprint: Some("compressed-review".into()),
+                checking_copies: false,
             },
         ];
         state

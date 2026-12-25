@@ -19,15 +19,16 @@ import (
 // The catalog is local to the server. Each media root gets a separate file so
 // identical relative paths on two volumes never share state.
 type catalog struct {
-	settings   *settings
-	db         *sql.DB
-	mu         sync.Mutex // serialize workspace read-modify-write operations
-	scanMu     sync.Mutex // one bulk probe pass per catalog
-	enrich     chan string
-	backupWork chan func(context.Context)
-	backupDone chan struct{}
-	stop       context.CancelFunc
-	done       chan struct{}
+	titleFolders titleFolderCache
+	settings     *settings
+	db           *sql.DB
+	mu           sync.Mutex // serialize workspace read-modify-write operations
+	scanMu       sync.Mutex // one bulk probe pass per catalog
+	enrich       chan string
+	backupWork   chan func(context.Context)
+	backupDone   chan struct{}
+	stop         context.CancelFunc
+	done         chan struct{}
 }
 
 func stateDirectory() (string, error) {

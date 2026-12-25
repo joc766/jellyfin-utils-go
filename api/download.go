@@ -50,6 +50,9 @@ func (s server) downloadSpec(job transferJob) jobs.Spec {
 		Label: "Download · " + job.Folder + " · " + name,
 		Media: media, ResumeData: data, Targets: []string{filepath.Join(s.root, rel)}, Input: "ssh://" + p.Host + ":" + p.Destination,
 		Run: func(ctx context.Context, emit func(ffmpeg.ProgressState, *makemkv.Progress)) error {
+			if s.catalog != nil {
+				defer s.catalog.titleFolders.invalidate()
+			}
 			return s.receiveFile(ctx, job, stageRel, emit)
 		},
 		Discard: func(ctx context.Context) error {

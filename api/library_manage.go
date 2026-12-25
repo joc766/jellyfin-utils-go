@@ -109,6 +109,9 @@ func addLibraryFolder(titles map[string]libraryTitle, tree, kind, folder, artwor
 }
 
 func (s server) localLibraryTitles(kind string, withArtwork bool) (map[string]libraryTitle, error) {
+	if err := s.checkLocalLibraryRoot(); err != nil {
+		return nil, err
+	}
 	titles := map[string]libraryTitle{}
 	ignored := s.ignoredFiles()
 	for _, tree := range []string{"raw", "compressed"} {
@@ -142,6 +145,17 @@ func (s server) localLibraryTitles(kind string, withArtwork bool) (map[string]li
 		}
 	}
 	return titles, nil
+}
+
+func (s server) checkLocalLibraryRoot() error {
+	info, err := os.Stat(s.root)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("local library root unavailable")
+	}
+	return nil
 }
 
 func folderArtwork(files []os.DirEntry, ignored []string) (cover, thumb string, artworkOnly bool) {
@@ -237,21 +251,26 @@ func (s server) libraryTitles(w http.ResponseWriter, r *http.Request) {
 	switch side {
 	case "local":
 		var err error
-		titles, err = s.localLibraryTitles(kind, true)
+		titles, _, err = s.localTitleFolders(r.Context(), kind, true, false)
 		if err != nil {
-			http.Error(w, err.Error(), 400)
+			status := http.StatusServiceUnavailable
+			if errors.Is(err, os.ErrPermission) {
+				status = http.StatusForbidden
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 	case "remote":
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
-		p, err := s.remoteLocation("")
+		var err error
+		titles, _, err = s.remoteTitleFolders(ctx, kind, true)
 		if err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-		titles, err = p.remoteLibraryTitles(ctx, kind)
-		if err != nil {
+			var configErr jellyfinLocationError
+			if errors.As(err, &configErr) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			http.Error(w, err.Error(), 502)
 			return
 		}
@@ -259,7 +278,6 @@ func (s server) libraryTitles(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Choose Local or Remote", 400)
 		return
 	}
-	mergeLibraryTitles(titles)
 	posters, err := s.catalog.posterIDs()
 	if err != nil {
 		http.Error(w, "Could not check the poster cache", 500)
@@ -296,10 +314,13 @@ func (s server) libraryTitles(w http.ResponseWriter, r *http.Request) {
 
 func (p transferPlan) remoteLibraryTitles(ctx context.Context, kind string) (map[string]libraryTitle, error) {
 	out, err := p.ssh(ctx, nil, remotePathCheck+`
+`+remoteLibraryBaseCheck+`
 for tree in raw compressed; do
   dir=$1/$tree/$2
-  check_path "$dir" "$1"
-  [ -d "$dir" ] || continue
+check_path "$dir" "$1"
+[ ! -d "${dir%/*}" ] || [ -x "${dir%/*}" ] || { echo 'Jellyfin library tree unavailable' >&2; exit 1; }
+[ -d "$dir" ] || continue
+[ -r "$dir" ] && [ -x "$dir" ] || { echo 'Jellyfin library folder unavailable' >&2; exit 1; }
   for folder in "$dir"/*; do
     [ -d "$folder" ] && [ ! -L "$folder" ] || continue
     artwork=
@@ -479,6 +500,9 @@ func (s server) recordLibraryRemoval(rel string) {
 
 // All paths in one removal belong to the same library folder.
 func (s server) recordLibraryRemovals(paths []string) {
+	if len(paths) > 0 && s.catalog != nil {
+		s.catalog.titleFolders.invalidate()
+	}
 	if len(paths) == 0 {
 		return
 	}

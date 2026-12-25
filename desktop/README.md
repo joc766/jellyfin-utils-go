@@ -23,6 +23,10 @@ Title pages show active queue work directly on the affected copy card: uploads a
 
 Library and title pages show a highlighted bottom bar for the currently running job, with its title, action or transfer phase, progress, percent, remaining time, and waiting count. Clicking the bar opens the Queue.
 
+The sidebar shows server connection status. After wake, the app refreshes the Library, Queue and open project, with automatic retries for temporary failures. Recently opened projects show their last comparison while refreshing. The **Files** header shows freshness and offers **Refresh** or **Retry**. If Jellyfin cannot be reached, its files are marked unavailable while the local inventory remains visible.
+
+Set `MEDIA_REQUEST_TIMINGS=1` when launching the desktop app to log redacted request timings. Match the request ID to the Go server's `title comparison` timing line to see folder lookup, inventory and catalog timings.
+
 In a title project, the arrow between file cards opens a single-file **Upload** or **Download** review. Missing copies point toward the destination. For a differing pair, a known local revision change (or a newer local modification time when no verified revisions were seen in this project) can suggest uploading. Existing Jellyfin destinations require explicit replacement approval. Tagged filenames are preserved by default.
 
 Right-click a project file card or the file information panel to open its actions at the pointer, or use the **•••** button on the card or inspector header. Delete local or Jellyfin files permanently from that menu, or choose **File information** and the available upload/download action. Deletion is revision-pinned, disabled while that file has active queue work, and asks for confirmation; when no other verified copy exists, it explains what could be lost and requires an acknowledgement. Successful deletion refreshes the project and closes that copy's inspector tab.

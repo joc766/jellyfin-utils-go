@@ -86,8 +86,11 @@ fn main() {
     let app = app.titlebar(rune::Titlebar::new(view::TITLEBAR_HEIGHT).traffic_lights(10.0, 12.0));
     app.on_power(|state, event, _| {
         if matches!(event, rune::PowerEvent::DidWake { user: true }) {
-            state.refresh_jobs_on_wake();
+            state.recover_connection();
         }
+    })
+    .on_window_event(|state, event, _| {
+        matches!(event, rune::WindowEvent::Focused(true)) && state.recover_if_overdue()
     })
     .run();
 }
@@ -127,6 +130,7 @@ fn fixture_cleanup(state: &mut State) {
             local_error: None,
             remote_error: None,
             fingerprint: Some("raw-review".into()),
+            checking_copies: false,
         },
         media_client::Inventory {
             tree: media_client::Tree::Compressed,
@@ -141,6 +145,7 @@ fn fixture_cleanup(state: &mut State) {
             local_error: None,
             remote_error: None,
             fingerprint: Some("compressed-review".into()),
+            checking_copies: false,
         },
     ];
 }
@@ -928,5 +933,96 @@ mod tests {
         click(&mut app, "cancel-217");
         click(&mut app, "keep-job");
         assert!(app.state.confirm_cancel.is_none());
+    }
+
+    #[test]
+    fn file_cards_share_one_height_and_active_job_menu_sits_above_its_ring() {
+        let env = Env {
+            system_dark: true,
+            scale: 1.0,
+        };
+        let mut state = State::new();
+        state.fixture_project();
+        if let Some(job) = state
+            .jobs
+            .value
+            .as_mut()
+            .and_then(|page| page.jobs.first_mut())
+            .and_then(|job| job.media.as_mut())
+        {
+            job.kind = Some("vmaf".into());
+        }
+        {
+            let detail = state.detail.value.as_mut().unwrap();
+            detail.files[0].remote = None;
+            detail.files.push(media_client::TitleFile {
+                id: "compressed/poster".into(),
+                name: "poster.jpg".into(),
+                tree: media_client::Tree::Compressed,
+                local: None,
+                remote: Some(media_client::FileCopy {
+                    path: "compressed/movie/Example Movie/poster.jpg".into(),
+                    revision: "poster".into(),
+                    bytes: 241_600,
+                    ..Default::default()
+                }),
+                source: None,
+                check: None,
+            });
+        }
+        let mut app = Runtime::new(state, view::app, (1000.0, 760.0), env);
+        app.frame(0.0);
+        let rect = |app: &Runtime<State>, key: &str| {
+            app.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+                .unwrap_or_else(|| panic!("{key} is not mounted"))
+                .rect
+        };
+        let card = rect(&app, "info-local");
+        let trigger = rect(&app, "copy-actions-card-local-compressed-example");
+        let ring = rect(&app, "job-ring-217");
+        assert!(trigger[1] + trigger[3] <= ring[1]);
+        assert!(((trigger[0] + trigger[2] / 2.0) - (ring[0] + ring[2] / 2.0)).abs() < 0.5);
+        assert!(trigger[1] >= card[1] && trigger[1] + trigger[3] <= card[1] + card[3]);
+
+        let mut idle_state = State::new();
+        idle_state.fixture_project();
+        idle_state.jobs.value.as_mut().unwrap().jobs.clear();
+        let mut idle = Runtime::new(idle_state, view::app, (1000.0, 760.0), env);
+        idle.frame(0.0);
+        let idle_card = rect(&idle, "info-local");
+
+        let cards_for = |key: &str| {
+            app.elements()
+                .into_iter()
+                .filter(|element| !element.exiting && element.key.as_deref() == Some(key))
+                .map(|element| element.rect)
+                .collect::<Vec<_>>()
+        };
+        let locals = cards_for("info-local");
+        let remotes = cards_for("info-remote");
+        assert_eq!(locals.len(), 2);
+        assert_eq!(remotes.len(), 2);
+        for (name, cards) in [("local", &locals), ("remote", &remotes)] {
+            for card in cards {
+                assert!(
+                    (card[0] - cards[0][0]).abs() < 0.5,
+                    "{name} cards are not aligned: {cards:?}"
+                );
+                assert!(
+                    (card[2] - cards[0][2]).abs() < 0.5,
+                    "{name} card widths differ: {cards:?}"
+                );
+                assert!(
+                    (card[3] - idle_card[3]).abs() < 0.5,
+                    "{name} card {card:?} differs in height from {idle_card:?}"
+                );
+            }
+        }
+        assert!(
+            (locals[0][2] - remotes[0][2]).abs() < 0.5,
+            "local {locals:?} and remote {remotes:?} widths differ"
+        );
     }
 }

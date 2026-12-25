@@ -210,7 +210,14 @@ fn shelf_heading(s: &State, side: Side, count: usize) -> El {
                     theme().text,
                 ))
                 .child(heading(label))
-                .child(muted(count.to_string()).grow(1.0))
+                .child(
+                    muted(if shelf.titles.value.is_some() {
+                        count.to_string()
+                    } else {
+                        String::new()
+                    })
+                    .grow(1.0),
+                )
                 .child(muted(location)),
         )
         .children(
@@ -424,6 +431,7 @@ fn library_actions_overlay(s: &State, layer: &mut Vec<El>) {
     let can_cleanup = actions::title_has_cleanup(title, s.kind)
         && !s.actions.busy
         && !s.offline
+        && s.shelf_current(Side::Local)
         && s.actions.delete.is_none()
         && s.actions.cleanup.is_none()
         && s.active_title_job(title, s.kind).is_none();
