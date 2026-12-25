@@ -3,14 +3,17 @@ use std::fs;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+use web_time::Instant;
 
 use media_client::Url;
 use rune::Pixels;
 use tokio::sync::Mutex;
 
+#[cfg(not(target_arch = "wasm32"))]
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -33,17 +36,27 @@ const DECODED_CACHE_CAPACITY: usize = 512;
 
 impl ImageCache {
     pub fn new() -> Self {
-        let dir = std::env::var_os("MEDIA_MANAGER_CACHE_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(default_cache_dir);
-        Self::at(dir)
+        #[cfg(target_arch = "wasm32")]
+        return Self::with_directory(None);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = std::env::var_os("MEDIA_MANAGER_CACHE_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(default_cache_dir);
+            Self::at(dir)
+        }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn at(dir: PathBuf) -> Self {
+        Self::with_directory(Some(dir))
+    }
+
+    fn with_directory(dir: Option<PathBuf>) -> Self {
         Self {
             inner: Arc::new(Inner {
-                dir: Some(dir),
+                dir,
                 flights: Mutex::new(HashMap::new()),
                 decoded: StdMutex::new(HashMap::new()),
             }),
@@ -52,13 +65,7 @@ impl ImageCache {
 
     #[cfg(test)]
     pub fn disabled() -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                dir: None,
-                flights: Mutex::new(HashMap::new()),
-                decoded: StdMutex::new(HashMap::new()),
-            }),
-        }
+        Self::with_directory(None)
     }
 
     pub fn decoded(&self, url: &Url, size: (u32, u32)) -> Option<Pixels> {
@@ -117,6 +124,7 @@ impl ImageCache {
         (!bytes.is_empty()).then_some(bytes)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn write(&self, url: &Url, bytes: &[u8]) {
         let Some(path) = self.path(url) else {
             return;
@@ -177,6 +185,7 @@ impl ImageCache {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn default_cache_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     #[cfg(target_os = "macos")]

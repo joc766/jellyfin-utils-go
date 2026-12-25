@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 
+use futures_util::{StreamExt, stream};
 use media_client::{Client, Side, Title, Url};
-use rune::{ImageLimits, Pixels, raster_rgba_contain};
-use tokio::task::{JoinHandle, JoinSet};
+use rune::Pixels;
+#[cfg(not(target_arch = "wasm32"))]
+use rune::{ImageLimits, raster_rgba_contain};
 
 use crate::image_cache::ImageCache;
+use crate::platform::{JoinHandle, Runtime, TaskBound};
 
 const CONCURRENT_DOWNLOADS: usize = 4;
 
@@ -36,12 +39,12 @@ impl Posters {
 
     pub fn load(
         &mut self,
-        runtime: &tokio::runtime::Runtime,
+        runtime: &Runtime,
         client: Client,
         side: Side,
         titles: &[Title],
         cache: ImageCache,
-        publish: impl Fn(u64, String, Option<Pixels>) + Send + 'static,
+        publish: impl Fn(u64, String, Option<Pixels>) + TaskBound + 'static,
     ) {
         let entries = titles
             .iter()
@@ -53,11 +56,11 @@ impl Posters {
 
     pub fn load_entries(
         &mut self,
-        runtime: &tokio::runtime::Runtime,
+        runtime: &Runtime,
         client: Client,
         entries: Vec<(String, Vec<Url>)>,
         cache: ImageCache,
-        publish: impl Fn(u64, String, Option<Pixels>) + Send + 'static,
+        publish: impl Fn(u64, String, Option<Pixels>) + TaskBound + 'static,
     ) {
         if self
             .request
@@ -74,24 +77,14 @@ impl Posters {
             .collect();
         let generation = self.generation;
         self.request = Some(runtime.spawn(async move {
-            let mut waiting = waiting.into_iter();
-            let mut downloads = JoinSet::new();
-            loop {
-                while downloads.len() < CONCURRENT_DOWNLOADS {
-                    let Some((folder, urls)) = waiting.next() else {
-                        break;
-                    };
-                    let client = client.clone();
-                    let cache = cache.clone();
-                    downloads.spawn(async move {
-                        (folder, load_image(&client, urls, (160, 240), &cache).await)
-                    });
-                }
-                match downloads.join_next().await {
-                    Some(Ok((folder, pixels))) => publish(generation, folder, pixels),
-                    Some(Err(_)) => continue,
-                    None => break,
-                }
+            let mut downloads = stream::iter(waiting.into_iter().map(move |(folder, urls)| {
+                let client = client.clone();
+                let cache = cache.clone();
+                async move { (folder, load_image(&client, urls, (160, 240), &cache).await) }
+            }))
+            .buffer_unordered(CONCURRENT_DOWNLOADS);
+            while let Some((folder, pixels)) = downloads.next().await {
+                publish(generation, folder, pixels);
             }
         }));
     }
@@ -129,17 +122,21 @@ pub async fn load_image(
         let Ok(bytes) = client.poster_bytes(url.clone()).await else {
             continue;
         };
-        let writer = cache.clone();
-        let cache_url = url.clone();
-        let pixels = tokio::task::spawn_blocking(move || {
-            let (w, h, rgba) =
-                raster_rgba_contain(&bytes, size.0, size.1, ImageLimits::default()).ok()?;
-            writer.write(&cache_url, &bytes);
-            Some(Pixels::from_rgba(w, h, rgba))
-        })
-        .await
-        .ok()
-        .flatten();
+        #[cfg(not(target_arch = "wasm32"))]
+        let pixels = {
+            let writer = cache.clone();
+            let cache_url = url.clone();
+            tokio::task::spawn_blocking(move || {
+                let pixels = raster(&bytes, size)?;
+                writer.write(&cache_url, &bytes);
+                Some(pixels)
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let pixels = decode(bytes, size).await;
         if let Some(pixels) = pixels {
             cache.store_decoded(&url, size, &pixels);
             return Some(pixels);
@@ -148,15 +145,67 @@ pub async fn load_image(
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn raster(bytes: &[u8], size: (u32, u32)) -> Option<Pixels> {
+    let (w, h, rgba) = raster_rgba_contain(bytes, size.0, size.1, ImageLimits::default()).ok()?;
+    Some(Pixels::from_rgba(w, h, rgba))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 async fn decode(bytes: Vec<u8>, size: (u32, u32)) -> Option<Pixels> {
-    tokio::task::spawn_blocking(move || {
-        let (w, h, rgba) =
-            raster_rgba_contain(&bytes, size.0, size.1, ImageLimits::default()).ok()?;
-        Some(Pixels::from_rgba(w, h, rgba))
-    })
-    .await
-    .ok()
-    .flatten()
+    tokio::task::spawn_blocking(move || raster(&bytes, size))
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn decode(bytes: Vec<u8>, size: (u32, u32)) -> Option<Pixels> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{Blob, CanvasRenderingContext2d, HtmlCanvasElement, ImageBitmap};
+
+    let window = web_sys::window()?;
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes.as_slice()));
+    let blob = Blob::new_with_u8_array_sequence(&parts).ok()?;
+    let bitmap: ImageBitmap = JsFuture::from(window.create_image_bitmap_with_blob(&blob).ok()?)
+        .await
+        .ok()?
+        .dyn_into()
+        .ok()?;
+    let pixels = (|| {
+        let canvas: HtmlCanvasElement = window
+            .document()?
+            .create_element("canvas")
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        let scale = (size.0 as f64 / bitmap.width() as f64)
+            .min(size.1 as f64 / bitmap.height() as f64)
+            .min(1.0);
+        let width = (bitmap.width() as f64 * scale).round().max(1.0) as u32;
+        let height = (bitmap.height() as f64 * scale).round().max(1.0) as u32;
+        canvas.set_width(width);
+        canvas.set_height(height);
+        let context: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.dyn_into().ok()?;
+        context
+            .draw_image_with_image_bitmap_and_dw_and_dh(
+                &bitmap,
+                0.0,
+                0.0,
+                width as f64,
+                height as f64,
+            )
+            .ok()?;
+        let rgba = context
+            .get_image_data(0.0, 0.0, width as f64, height as f64)
+            .ok()?
+            .data()
+            .0;
+        Some(Pixels::from_rgba(width, height, rgba))
+    })();
+    bitmap.close();
+    pixels
 }
 
 #[cfg(test)]

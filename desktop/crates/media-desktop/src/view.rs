@@ -290,6 +290,18 @@ fn sidebar(s: &State) -> El {
         .pt(16.0)
         .gap(6.0)
         .fill(kit().c.layer_01)
+        .children(cfg!(target_arch = "wasm32").then(|| {
+            icon_button(
+                "toggle-sidebar",
+                if collapsed {
+                    "Expand sidebar"
+                } else {
+                    "Collapse sidebar"
+                },
+                &rune_kit_core::shell::SIDEBAR,
+                State::toggle_sidebar,
+            )
+        }))
         .child(sidebar_button(
             collapsed,
             "library",
@@ -413,7 +425,7 @@ fn shortcuts(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_queue();
         true
     } else if FOCUS_LIBRARY_SEARCH_SHORTCUT.matches_tx(event, tx) {
-        if s.queue_open || s.preview.is_some() || s.project.is_some() {
+        if s.queue_open || s.has_preview() || s.project.is_some() {
             return false;
         }
         tx.focus("library-search", true);
@@ -426,20 +438,26 @@ fn shortcuts(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn app(s: &State, cx: &mut Cx<State>) -> El {
     cx.press_cursor(Cursor::Pointer);
     let chrome = cx.chrome_insets();
+    let compact = cx.window_size().0 < 700.0;
+    let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let leading_inset = if cfg!(target_os = "macos") {
         chrome.leading.max(70.0)
     } else {
         chrome.leading
     };
     let mut layer = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let preview = s.preview.as_ref().map(crate::project::player);
+    #[cfg(target_arch = "wasm32")]
+    let preview = None;
     let content = if s.queue_open {
         queue(s)
-    } else if let Some(preview) = &s.preview {
-        crate::project::player(preview)
+    } else if let Some(preview) = preview {
+        preview
     } else if let Some(project) = &s.project {
-        crate::project::workspace(s, project, &mut layer)
+        crate::project::workspace(s, project, compact, &mut layer)
     } else {
-        crate::library::page(s, &mut layer)
+        crate::library::page(s, compact, &mut layer)
     };
     let running = s.jobs.value.iter().flat_map(|page| &page.jobs).find(|job| {
         !job.finished && !matches!(job.status.as_str(), "queued" | "paused") && !job.cleaning_up
@@ -456,7 +474,7 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .padding(20.0)
+        .padding(if compact { 10.0 } else { 20.0 })
         .gap(14.0)
         .children(
             s.connection_error
@@ -464,13 +482,13 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
                 .map(|error| muted(format!("Could not connect: {error}")).key("connection-error")),
         )
         .child(content);
-    let current_job = running.filter(|_| !s.queue_open);
+    let current_job = running.filter(|_| !s.queue_open && !compact);
     if let Some(job) = current_job {
         main = main.child(current_job_bar(s, job, waiting));
     }
     let toast_inset = if current_job.is_some() { 118.0 } else { 48.0 };
     layer.extend(actions::notifications(s, toast_inset));
-    actions::render_dialogs(s, &mut layer);
+    actions::render_dialogs(s, compact, &mut layer);
     if s.queue_open && s.history_open {
         history_filter_dialog(s, &mut layer);
     }
@@ -484,17 +502,71 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(theme().bg)
-        .pt(chrome.top)
-        .on_menu_shortcut(shortcuts)
-        .child(titlebar(s, leading_inset))
+        .pt(chrome.top.max(safe_top))
+        .pr(safe_right)
+        .pb(safe_bottom)
+        .pl(safe_left)
+        .on_menu_shortcut(shortcuts);
+    let root = if compact {
+        let active = s
+            .jobs
+            .value
+            .iter()
+            .flat_map(|page| &page.jobs)
+            .filter(|job| !job.finished)
+            .count();
+        root.child(
+            row()
+                .px(10.0)
+                .items_center()
+                .child(connection_indicator(s).grow(1.0))
+                .child(sidebar_web_link(true).w(44.0)),
+        )
+        .child(main)
         .child(
             row()
-                .w_full()
-                .min_h(0.0)
-                .grow(1.0)
-                .child(sidebar(s))
-                .child(main),
-        );
+                .key("bottom-navigation")
+                .gap(6.0)
+                .padding(8.0)
+                .fill(kit().c.layer_01)
+                .child(
+                    sidebar_button(
+                        false,
+                        "library",
+                        "Library",
+                        &icons::LIBRARY,
+                        !s.queue_open,
+                        State::open_library,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(44.0),
+                )
+                .child(
+                    sidebar_button(
+                        false,
+                        "queue",
+                        format!("Queue · {active}"),
+                        &icons::QUEUE,
+                        s.queue_open,
+                        State::open_queue,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(44.0),
+                ),
+        )
+    } else {
+        root.children((!cfg!(target_arch = "wasm32")).then(|| titlebar(s, leading_inset)))
+            .child(
+                row()
+                    .w_full()
+                    .min_h(0.0)
+                    .grow(1.0)
+                    .child(sidebar(s))
+                    .child(main),
+            )
+    };
     rune_kit_core::root(root, layer)
 }
 
@@ -1376,6 +1448,7 @@ fn job_content(s: &State, job: &Job, actions: Option<El>) -> El {
         .w_full()
         .gap(14.0)
         .items_center()
+        .flex_wrap()
         .child(metric("Elapsed", clock_text(job.elapsed_seconds)))
         .child(metric("Est. remaining", remaining))
         .child(metric(speed_label, speed_value))

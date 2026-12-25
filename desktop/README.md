@@ -27,6 +27,25 @@ The sidebar shows server connection status. After wake, the app refreshes the Li
 
 Set `MEDIA_REQUEST_TIMINGS=1` when launching the desktop app to log redacted request timings. Match the request ID to the Go server's `title comparison` timing line to see folder lookup, inventory and catalog timings.
 
+## Browser build
+
+The same Rune app builds for the browser. On phones it uses bottom navigation, stacked file comparisons, and a full-width inspector. Video samples are available in the native app. The classic web panel keeps its existing encoding, disc and settings workflows.
+
+The browser build also needs Python 3.11 or newer. From the repository root, install the Wasm target and the `wasm-bindgen-cli` version listed in `desktop/Cargo.lock`, then build the bundled server:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+bash desktop/web/build.sh
+go build -tags runeweb -o /path/to/media-manager ./api
+```
+
+Use `bash desktop/web/build.sh --dev` for a faster local build. No Node.js is needed on the deployed server. The optional `runeweb` tag embeds the generated assets; Go builds without that tag still serve the classic panel. The Rune app is at `/app/` and uses the same origin for its API requests.
+
+Test locally at `http://localhost:8080/app/`. To access it on a phone, use HTTPS. For a private Tailscale deployment, start the Go server with `PANEL_LISTEN_ADDR=127.0.0.1:8080` and run `tailscale serve --bg http://127.0.0.1:8080` on the server. This changes direct LAN access; point native clients at the HTTPS address before switching. The API itself has no login, so keep it private to authorized devices. In Safari, open the HTTPS `/app/` URL and use **Add to Home Screen**. Media operations still require a connection to the server.
+
+For a phone-sized Chrome smoke test against an isolated fixture: run `npm ci` in `web/`, build the browser assets, then run `PANEL_BROWSER_TEST=1 go test -tags runeweb ./api -run '^TestRuneWeb'` from the repository root.
+
 In a title project, the arrow between file cards opens a single-file **Upload** or **Download** review. Missing copies point toward the destination. For a differing pair, a known local revision change (or a newer local modification time when no verified revisions were seen in this project) can suggest uploading. Existing Jellyfin destinations require explicit replacement approval. Tagged filenames are preserved by default.
 
 Right-click a project file card or the file information panel to open its actions at the pointer, or use the **•••** button on the card or inspector header. Delete local or Jellyfin files permanently from that menu, or choose **File information** and the available upload/download action. Deletion is revision-pinned, disabled while that file has active queue work, and asks for confirmation; when no other verified copy exists, it explains what could be lost and requires an acknowledgement. Successful deletion refreshes the project and closes that copy's inspector tab.

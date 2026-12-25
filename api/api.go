@@ -48,6 +48,7 @@ func (s server) routes() http.Handler {
 	}
 	files, _ := fs.Sub(panel, "panel")
 	static := http.FileServerFS(files)
+	registerRuneWeb(mux)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if isV1(w) {
 			http.NotFound(w, r)

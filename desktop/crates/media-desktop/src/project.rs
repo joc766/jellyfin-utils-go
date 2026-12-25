@@ -1,6 +1,8 @@
 use media_client::{FileCopy, Job, Kind, Quality, Side, Stream, Tag, TitleFile, Tree};
+#[cfg(not(target_arch = "wasm32"))]
+use rune::SurfaceFit;
 use rune::tok::type_;
-use rune::{Align, Color, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el, row, text};
+use rune::{Align, Color, El, ScrollSpec, Spring, Transition, col, el, row, text};
 use rune_kit_core::{
     Badge, Button, ButtonVariant, Callout, Collapsible, ControlSize, IconButton, IconButtonVariant,
     Menu, MenuItem,
@@ -8,18 +10,27 @@ use rune_kit_core::{
 
 use crate::icons;
 use crate::library::{image, tree_name};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::player::Preview;
 use crate::state::{Inspection, InspectorSection, Project, State, actions};
 use crate::view::{
-    body, button, glyph, heading, icon_button, icon_text_button, interactive, job_ring, kit,
-    load_status, muted, segmented_control, segmented_kit, size, theme,
+    body, button, glyph, heading, icon_text_button, interactive, job_ring, kit, load_status, muted,
+    size, theme,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::view::{icon_button, segmented_control, segmented_kit};
 
 const INSPECTOR_WIDTH: f32 = 370.0;
 const INSPECTOR_GAP: f32 = 14.0;
 
-pub fn workspace(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
+pub fn workspace(s: &State, project: &Project, compact: bool, layer: &mut Vec<El>) -> El {
     let active = s.active_inspection();
+    if compact {
+        return match active {
+            Some(info) => file_info(s, info, &s.inspections, true, layer),
+            None => page(s, project, true, layer),
+        };
+    }
     let mut inspector = row()
         .key("inspector-slot")
         .w(0.0)
@@ -48,7 +59,7 @@ pub fn workspace(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
         } else {
             std::slice::from_ref(info)
         };
-        let panel = file_info(s, info, tabs, layer);
+        let panel = file_info(s, info, tabs, false, layer);
         // The last tab stays visible during close but stops receiving input.
         let panel = if active.is_some() {
             panel
@@ -64,11 +75,11 @@ pub fn workspace(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
-        .child(page(s, project, layer))
+        .child(page(s, project, false, layer))
         .child(inspector)
 }
 
-fn page(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
+fn page(s: &State, project: &Project, compact: bool, layer: &mut Vec<El>) -> El {
     let movie = s.movie(&project.title);
     let title = movie.map_or_else(|| project.title.name(), |movie| &movie.title);
     let metadata = movie.map(|movie| {
@@ -143,7 +154,7 @@ fn page(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
                         .child(muted("Thumb")),
                 ),
         );
-    let hero = row()
+    let hero = if compact { col() } else { row() }
         .w_full()
         .flex_wrap()
         .padding(16.0)
@@ -178,7 +189,7 @@ fn page(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
                     .key("back-library"),
             ),
         )
-        .child(scroll.child(files(s, project, layer)))
+        .child(scroll.child(files(s, project, compact, layer)))
 }
 
 fn cleanup_banner(s: &State, project: &Project) -> Option<El> {
@@ -303,7 +314,7 @@ fn job_location(
     }
 }
 
-fn files(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
+fn files(s: &State, project: &Project, compact: bool, layer: &mut Vec<El>) -> El {
     let checking = !s.detail.stale
         && s.detail.value.as_ref().is_some_and(|detail| {
             detail
@@ -363,16 +374,17 @@ fn files(s: &State, project: &Project, layer: &mut Vec<El>) -> El {
         )
         .children(load_status(&s.detail, "file comparison").map(|status| status.key("file-status")))
         .children(checking.then(|| muted("Verifying matching copies…")))
-        .child(file_section(s, Tree::Raw, project.raw_open, layer))
+        .child(file_section(s, Tree::Raw, project.raw_open, compact, layer))
         .child(file_section(
             s,
             Tree::Compressed,
             project.compressed_open,
+            compact,
             layer,
         ))
 }
 
-fn file_section(s: &State, tree: Tree, open: bool, layer: &mut Vec<El>) -> El {
+fn file_section(s: &State, tree: Tree, open: bool, compact: bool, layer: &mut Vec<El>) -> El {
     let section_key = format!("files-{}", tree.wire());
     let section = Collapsible::new(tree_name(tree), open)
         .key(section_key.clone())
@@ -436,6 +448,7 @@ fn file_section(s: &State, tree: Tree, open: bool, layer: &mut Vec<El>) -> El {
                 file,
                 local_error.is_some() || s.detail.stale,
                 remote_error.is_some() || s.detail.stale,
+                compact,
                 layer,
             )
         })))
@@ -488,6 +501,7 @@ fn file_row(
     file: &TitleFile,
     local_error: bool,
     remote_error: bool,
+    compact: bool,
     layer: &mut Vec<El>,
 ) -> El {
     let label = file_label(s, file);
@@ -543,10 +557,23 @@ fn file_row(
         .py(8.0)
         .child(row_header)
         .child(
-            row()
+            (if compact { col() } else { row() })
                 .gap(10.0)
                 .child(location(s, file, &label, Side::Local, local_error, layer))
-                .child(col().w(32.0).shrink_by(0.0).center().children(arrow))
+                .children(if compact && arrow.is_none() {
+                    None
+                } else {
+                    Some(
+                        if compact {
+                            row().w_full()
+                        } else {
+                            col().w(32.0)
+                        }
+                        .shrink_by(0.0)
+                        .center()
+                        .children(arrow),
+                    )
+                })
                 .child(location(s, file, &label, Side::Remote, remote_error, layer)),
         )
 }
@@ -798,7 +825,13 @@ fn task_word(job: &Job) -> &'static str {
     }
 }
 
-fn file_info(s: &State, info: &Inspection, tabs: &[Inspection], layer: &mut Vec<El>) -> El {
+fn file_info(
+    s: &State,
+    info: &Inspection,
+    tabs: &[Inspection],
+    compact: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let tree = if info.copy.path.starts_with("raw/") {
         Tree::Raw
     } else {
@@ -1032,6 +1065,7 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection], layer: &mut Vec<
         content = content.child(inspector_section(info, InspectorSection::Vmaf, hint, panel));
     }
     if info.copy.is_video() {
+        #[cfg(not(target_arch = "wasm32"))]
         if tree == Tree::Compressed {
             content = content.child(inspector_section(
                 info,
@@ -1133,43 +1167,54 @@ fn file_info(s: &State, info: &Inspection, tabs: &[Inspection], layer: &mut Vec<
             ));
         }
     }
-    let panel = col()
-        .key("file-info")
-        .transition(Transition::none())
-        .role("region")
-        .label("File information")
-        .w(INSPECTOR_WIDTH)
-        .shrink_by(0.0)
-        .h_full()
-        .min_h(0.0)
-        .child({
-            let width = if tabs.len() == 1 { 300.0 } else { 178.0 };
-            row()
-                .key("inspection-tabs")
-                .role("tablist")
-                .label("Inspected files")
-                .w_full()
-                .gap(4.0)
-                .corners([8.0, 8.0, 0.0, 0.0])
-                .fill(theme().bg)
-                .scroll_x()
-                .children(
-                    tabs.iter()
-                        .map(|tab| inspection_tab(tab, width, tab.key == info.key)),
-                )
-        })
-        .child(
-            col()
-                .key("inspection-body")
-                .role("tabpanel")
-                .label(format!("{} · {}", info.side, info.label))
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .corners([0.0, 0.0, 10.0, 10.0])
-                .fill(theme().control_track)
-                .child(content),
-        );
+    let panel = if compact {
+        col().w_full()
+    } else {
+        col().w(INSPECTOR_WIDTH)
+    }
+    .key("file-info")
+    .transition(Transition::none())
+    .role("region")
+    .label("File information")
+    .shrink_by(0.0)
+    .h_full()
+    .min_h(0.0)
+    .children(compact.then(|| {
+        button(
+            "back-project",
+            "Back to files",
+            false,
+            State::close_inspections,
+        )
+    }))
+    .child({
+        let width = if tabs.len() == 1 { 300.0 } else { 178.0 };
+        row()
+            .key("inspection-tabs")
+            .role("tablist")
+            .label("Inspected files")
+            .w_full()
+            .gap(4.0)
+            .corners([8.0, 8.0, 0.0, 0.0])
+            .fill(theme().bg)
+            .scroll_x()
+            .children(
+                tabs.iter()
+                    .map(|tab| inspection_tab(tab, width, tab.key == info.key)),
+            )
+    })
+    .child(
+        col()
+            .key("inspection-body")
+            .role("tabpanel")
+            .label(format!("{} · {}", info.side, info.label))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .corners([0.0, 0.0, 10.0, 10.0])
+            .fill(theme().control_track)
+            .child(content),
+    );
     if active && let Some(file) = title_file {
         let file_id = file.id.clone();
         let side = info.side;
@@ -1206,6 +1251,7 @@ fn inspector_section(info: &Inspection, section: InspectorSection, hint: El, con
     let (key, label, icon) = match section {
         Summary => ("summary", "Summary", &icons::DOCUMENT),
         Vmaf => ("vmaf", "VMAF", &icons::ACTIVITY),
+        #[cfg(not(target_arch = "wasm32"))]
         Sample => ("sample", "Sample Video", &icons::PLAY),
         Streams => ("streams", "Stream Details", &icons::LAYERS),
         Compression => ("compression", "Compression Settings", &icons::SLIDERS),
@@ -1537,6 +1583,7 @@ fn stream_summary(stream: &Stream) -> String {
         .join(" · ")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sample_controls(s: &State, info: &Inspection) -> El {
     const POSITIONS: [u8; 6] = [0, 10, 25, 50, 75, 90];
     const LABELS: [&str; 6] = ["0%", "10%", "25%", "50%", "75%", "90%"];
@@ -1571,6 +1618,7 @@ fn sample_controls(s: &State, info: &Inspection) -> El {
         )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn player(preview: &Preview) -> El {
     let mut controls = row()
         .gap(10.0)

@@ -79,6 +79,29 @@ func posterBytes(ctx context.Context, src string) []byte {
 	return nil
 }
 
+func (s server) previewOMDbArtwork(w http.ResponseWriter, r *http.Request) {
+	if s.catalog == nil {
+		http.Error(w, "No library catalog", http.StatusServiceUnavailable)
+		return
+	}
+	query := r.URL.Query()
+	id, kind := query.Get("imdb"), query.Get("kind")
+	if !posterIMDb.MatchString(id) || (kind != "movie" && kind != "series") {
+		http.Error(w, "Choose an IMDb title", http.StatusBadRequest)
+		return
+	}
+	data, err := s.omdbArtwork(r.Context(), id, kind)
+	if err != nil {
+		http.Error(w, "Could not load OMDb artwork", http.StatusBadGateway)
+		return
+	}
+	if len(data) == 0 {
+		http.Error(w, "Poster is unavailable", http.StatusNotFound)
+		return
+	}
+	serveLibraryArtwork(w, r, data)
+}
+
 func (c *catalog) fetchMetadata(ctx context.Context, folder, key string) error {
 	match := movieFolder.FindStringSubmatch(folder)
 	if match == nil {

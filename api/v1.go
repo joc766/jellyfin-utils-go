@@ -116,6 +116,7 @@ func (s server) v1Routes(legacy *http.ServeMux) http.Handler {
 	mux.HandleFunc("GET /library/title", s.titleDetail)
 	mux.HandleFunc("POST /library/scan", s.libraryVideos)
 	mux.HandleFunc("GET /library/videos", s.libraryVideos)
+	mux.HandleFunc("GET /omdb/artwork", s.previewOMDbArtwork)
 	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/yaml")
 		w.Write(openAPI)

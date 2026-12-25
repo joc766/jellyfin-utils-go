@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Duration;
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
@@ -536,11 +537,12 @@ impl Client {
             );
         }
         base.set_path("/api/v1/");
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder();
+        #[cfg(not(target_arch = "wasm32"))]
+        let builder = builder
             .connect_timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| e.to_string())?;
+            .redirect(reqwest::redirect::Policy::none());
+        let http = builder.build().map_err(|e| e.to_string())?;
         Ok(Self { base, http })
     }
 
@@ -612,7 +614,14 @@ impl Client {
                 .and_then(|value| {
                     value.parse().ok().map(Duration::from_secs).or_else(|| {
                         let date = httpdate::parse_http_date(value).ok()?;
-                        Some(date.duration_since(SystemTime::now()).unwrap_or_default())
+                        let until = date.duration_since(std::time::UNIX_EPOCH).ok()?;
+                        Some(
+                            until.saturating_sub(
+                                SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default(),
+                            ),
+                        )
                     })
                 });
             let message = checked(response).await.unwrap_err();
@@ -848,6 +857,10 @@ impl Client {
         .json()
         .await
         .map_err(|e| e.without_url().to_string())
+    }
+
+    pub fn omdb_artwork(&self, kind: Kind, imdb: &str) -> Url {
+        self.url("omdb/artwork", &[("kind", omdb_kind(kind)), ("imdb", imdb)])
     }
 
     pub async fn tmdb_gallery(
@@ -1108,17 +1121,30 @@ impl Client {
     }
 
     pub async fn watch_job(&self, id: u64, mut update: impl FnMut(Job)) -> Result<()> {
-        let response = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.http
-                .get(self.url(&format!("jobs/{id}/events"), &[]))
-                .header(reqwest::header::ACCEPT, "text/event-stream")
-                .send(),
+        let request = self
+            .http
+            .get(self.url(&format!("jobs/{id}/events"), &[]))
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .send();
+        #[cfg(not(target_arch = "wasm32"))]
+        let response = tokio::time::timeout(Duration::from_secs(10), request)
+            .await
+            .map_err(|_| "Timed out opening the job event stream".to_owned())?;
+        #[cfg(target_arch = "wasm32")]
+        let response = match futures_util::future::select(
+            std::pin::pin!(request),
+            gloo_timers::future::TimeoutFuture::new(10_000),
         )
         .await
-        .map_err(|_| "Timed out opening the job event stream".to_owned())?
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| e.without_url().to_string())?;
+        {
+            futures_util::future::Either::Left((response, _)) => response,
+            futures_util::future::Either::Right(_) => {
+                return Err("Timed out opening the job event stream".into());
+            }
+        };
+        let response = response
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.without_url().to_string())?;
         let mut events = response.bytes_stream().eventsource();
         while let Some(event) = events.next().await {
             let event = event.map_err(|e| e.to_string())?;

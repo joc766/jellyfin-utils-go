@@ -1,18 +1,19 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::platform::{JoinHandle, Runtime, TaskBound};
 use media_client::{
-    Catalog, Client, DEFAULT_SERVER, Detail, FileCopy, FileInfo, Job, JobAction, JobPage, Kind,
-    MissingCopies, Movie, ReadError, ReadResult, Result, Side, Title, TitleFile, Tree,
+    Catalog, Client, Detail, FileCopy, FileInfo, Job, JobAction, JobPage, Kind, MissingCopies,
+    Movie, ReadError, ReadResult, Result, Side, Title, TitleFile, Tree,
 };
 use rune::{Pixels, TextEdit, Tx, Waker};
 use rune_kit_core::SelectState;
 use rune_kit_core::sortable::SortableState;
-use tokio::runtime::Runtime;
-use tokio::task::JoinHandle;
 
 use crate::image_cache::ImageCache;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::player::Preview;
 use crate::posters::{Posters, load_image};
 
@@ -143,11 +144,12 @@ pub struct Inspection {
 
 #[derive(Clone, Copy)]
 pub enum InspectorSection {
-    Summary,
-    Vmaf,
-    Sample,
-    Streams,
-    Compression,
+    Summary = 0,
+    Vmaf = 1,
+    #[cfg(not(target_arch = "wasm32"))]
+    Sample = 2,
+    Streams = 3,
+    Compression = 4,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -287,7 +289,9 @@ pub struct State {
     pub history_filter_draft: Option<HistoryFilters>,
     pub history_kind_picker: SelectState,
     pub history_expanded: HashSet<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub preview: Option<Preview>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub position: u8,
     pub actions: Actions,
     image_cache: ImageCache,
@@ -326,7 +330,13 @@ pub struct State {
 
 impl State {
     pub fn new() -> Self {
-        let server = std::env::var("MEDIA_MANAGER_URL").unwrap_or_else(|_| DEFAULT_SERVER.into());
+        #[cfg(not(target_arch = "wasm32"))]
+        let server = std::env::var("MEDIA_MANAGER_URL")
+            .unwrap_or_else(|_| media_client::DEFAULT_SERVER.into());
+        #[cfg(target_arch = "wasm32")]
+        let server = web_sys::window()
+            .and_then(|window| window.location().origin().ok())
+            .unwrap_or_default();
         let (send, receive) = mpsc::channel();
         Self {
             server,
@@ -361,7 +371,9 @@ impl State {
             history_filter_draft: None,
             history_kind_picker: SelectState::default(),
             history_expanded: HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             preview: None,
+            #[cfg(not(target_arch = "wasm32"))]
             position: 10,
             actions: Actions::default(),
             image_cache: ImageCache::new(),
@@ -421,8 +433,8 @@ impl State {
 
     fn spawn_request<F, Fut>(&self, work: F) -> Option<JoinHandle<()>>
     where
-        F: FnOnce(Client) -> Fut + Send + 'static,
-        Fut: Future<Output = Update> + Send + 'static,
+        F: FnOnce(Client) -> Fut + TaskBound + 'static,
+        Fut: Future<Output = Update> + TaskBound + 'static,
     {
         let client = self.client.clone()?;
         let runtime = self.runtime.as_ref()?;
@@ -677,7 +689,10 @@ impl State {
     }
 
     pub fn close_inspections(&mut self) {
-        self.preview = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.preview = None;
+        }
         for info in &mut self.inspections {
             if let Some(task) = info.request.take() {
                 task.abort();
@@ -1079,6 +1094,7 @@ impl State {
         true
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn recover_if_overdue(&mut self) -> bool {
         Instant::now() >= self.next_library && self.recover_connection()
     }
@@ -1399,6 +1415,18 @@ impl State {
         }
     }
 
+    pub fn has_preview(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.preview.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn start_preview(&mut self, title: String, side: Side, copy: &FileCopy) {
         if let (Some(client), Some(waker)) = (&self.client, &self.waker) {
             self.preview = Some(Preview::new(
@@ -1412,11 +1440,16 @@ impl State {
     }
 
     pub fn open_web(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let (Some(client), Some(runtime)) = (&self.client, &self.runtime) {
             let url = client.web_url();
             runtime.spawn_blocking(move || {
                 let _ = std::process::Command::new("open").arg(url).status();
             });
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(window) = web_sys::window() {
+            let _ = window.open_with_url_and_target_and_features("/", "_blank", "noopener");
         }
     }
 
@@ -1644,7 +1677,7 @@ impl State {
                 && !self.detail_retry.waiting(now)
                 && (now >= self.next_detail
                     || (!self.queue_open
-                        && self.preview.is_none()
+                        && !self.has_preview()
                         && self.api_reachable == Some(true)
                         && self.next_verification.is_some_and(|at| now >= at)))
             {
@@ -1653,6 +1686,7 @@ impl State {
             }
             tx.wake_after(Duration::from_secs(1));
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(preview) = &mut self.preview {
             changed |= preview.poll(tx);
         }

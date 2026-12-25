@@ -1,7 +1,10 @@
+use crate::platform::TaskBound;
+use futures_util::{StreamExt, stream};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use media_client::{
     ArtworkSelection, ArtworkUpload, CleanupStatus, Client, FileCopy, GalleryImage, Inventory, Job,
@@ -515,9 +518,9 @@ fn valid_upload_name(name: &str, original: &str) -> bool {
 }
 
 impl State {
-    fn write_action<F>(&mut self, work: impl FnOnce(Client) -> F + Send + 'static)
+    fn write_action<F>(&mut self, work: impl FnOnce(Client) -> F + TaskBound + 'static)
     where
-        F: Future<Output = Result<Change>> + Send + 'static,
+        F: Future<Output = Result<Change>> + TaskBound + 'static,
     {
         if self.actions.busy {
             return;
@@ -1239,8 +1242,12 @@ impl State {
             return;
         }
         let (generation, art) = (self.actions.generation, artwork.art);
+        #[cfg(target_arch = "wasm32")]
+        let kind = self.kind;
         let cache = self.image_cache.clone();
         self.spawn_request(move |client| async move {
+            #[cfg(target_arch = "wasm32")]
+            let omdb_url = omdb_url.map(|_| client.omdb_artwork(kind, &key));
             let url = omdb_url.unwrap_or_else(|| client.gallery_image(art, &key));
             let dims = if art == "poster" {
                 (400, 600)
@@ -1495,19 +1502,14 @@ impl State {
         if !missing.is_empty() {
             self.actions.checking_jobs = self
                 .spawn_request(move |client| async move {
-                    let mut jobs = Vec::new();
-                    for chunk in missing.chunks(8) {
-                        let mut requests = tokio::task::JoinSet::new();
-                        for &id in chunk {
-                            let client = client.clone();
-                            requests.spawn(async move { client.job(id).await });
-                        }
-                        while let Some(result) = requests.join_next().await {
-                            if let Ok(Ok(job)) = result {
-                                jobs.push(job);
-                            }
-                        }
-                    }
+                    let jobs = stream::iter(missing.into_iter().map(move |id| {
+                        let client = client.clone();
+                        async move { client.job(id).await }
+                    }))
+                    .buffer_unordered(8)
+                    .filter_map(|result| async move { result.ok() })
+                    .collect()
+                    .await;
                     Update::Action(ActionUpdate::Reconciled(jobs))
                 })
                 .is_some();
@@ -1880,7 +1882,7 @@ pub fn tag_control(s: &State, file: &FileCopy) -> El {
         )
 }
 
-pub fn render_dialogs(s: &State, layer: &mut Vec<El>) {
+pub fn render_dialogs(s: &State, compact: bool, layer: &mut Vec<El>) {
     if let Some(transfer) = &s.actions.transfer {
         transfer_dialog(s, transfer, layer);
     }
@@ -1888,7 +1890,7 @@ pub fn render_dialogs(s: &State, layer: &mut Vec<El>) {
         vmaf_dialog(s, test, layer);
     }
     if let Some(artwork) = &s.actions.artwork {
-        artwork_dialog(s, artwork, layer);
+        artwork_dialog(s, artwork, compact, layer);
         if artwork.replace_prompt {
             replace_artwork_dialog(artwork, layer);
         }
@@ -2269,7 +2271,7 @@ fn artwork_dialog_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
+fn artwork_dialog(s: &State, artwork: &Artwork, compact: bool, layer: &mut Vec<El>) {
     let blocked = s.actions.busy || artwork.status.pending;
     let title = if artwork.art == "poster" {
         "Change poster"
@@ -2341,7 +2343,7 @@ fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
         .key("artwork-candidates")
         .grow(1.0)
         .min_w(0.0)
-        .h(448.0)
+        .h(if compact { 240.0 } else { 448.0 })
         .min_h(0.0)
         .gap(8.0)
         .scroll(ScrollSpec::default());
@@ -2523,7 +2525,11 @@ fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
                 project.thumb.as_ref()
             }
         });
-    let dims = if artwork.art == "poster" {
+    let dims = if compact && artwork.art == "poster" {
+        (120.0, 180.0)
+    } else if compact {
+        (192.0, 108.0)
+    } else if artwork.art == "poster" {
         (250.0, 375.0)
     } else {
         (320.0, 180.0)
@@ -2568,7 +2574,7 @@ fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
         .child(muted(caption))
         .children(detail.map(muted));
 
-    let browser = row()
+    let browser = if compact { col() } else { row() }
         .key("artwork-browser")
         .w_full()
         .min_h(0.0)
@@ -2652,7 +2658,7 @@ fn artwork_dialog(s: &State, artwork: &Artwork, layer: &mut Vec<El>) {
     }
     let busy = s.actions.busy;
     let primary_disabled = primary_kind == ArtworkPrimary::None || busy;
-    let footer = row()
+    let footer = if compact { col() } else { row() }
         .key("artwork-actions")
         .w_full()
         .gap(8.0)

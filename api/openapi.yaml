@@ -674,6 +674,14 @@ paths:
         description: Query, Type (movie or series), and optional Key
         content: *objectBody
       responses: *read
+  /omdb/artwork:
+    get:
+      operationId: previewOMDbArtwork
+      summary: Read the OMDb poster for an IMDb title
+      parameters:
+        - {$ref: '#/components/parameters/IMDb'}
+        - {name: kind, in: query, required: true, schema: {type: string, enum: [movie, series]}}
+      responses: *media
   /library/artwork:
     get:
       operationId: getFolderArtwork

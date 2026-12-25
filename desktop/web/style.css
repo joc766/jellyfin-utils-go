@@ -1,0 +1,18 @@
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: pinch-zoom;
+  background: #101113;
+  color: #f1f2f3;
+}
+
+#status {
+  padding: 24px;
+  font: 16px system-ui;
+}
+
+a { color: #8ac3ff; }
+:focus-visible { outline: 2px solid #8ac3ff; outline-offset: 2px; }

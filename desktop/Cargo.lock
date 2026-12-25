@@ -217,6 +217,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gloo-timers"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbb143cf96099802033e0d4f4963b19fd2e0b728bcf076cd9cf7f6634f092994"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -478,22 +490,30 @@ version = "0.1.0"
 dependencies = [
  "eventsource-stream",
  "futures-util",
+ "gloo-timers",
  "httpdate",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "web-time",
 ]
 
 [[package]]
 name = "media-desktop"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
+ "js-sys",
  "media-client",
  "rune",
  "rune-kit-core",
  "time",
  "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
@@ -997,6 +1017,7 @@ name = "rune-image"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=d2a013388cea7e5d9e11986ecf7d385a30f89bba#d2a013388cea7e5d9e11986ecf7d385a30f89bba"
 dependencies = [
+ "js-sys",
  "procwatch",
  "rune-codecs",
  "rune-core",
@@ -1006,6 +1027,7 @@ dependencies = [
  "rune-vector",
  "rune-webp",
  "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1286,6 +1308,7 @@ dependencies = [
  "rune-text-types",
  "rune-unicode",
  "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1302,6 +1325,7 @@ dependencies = [
  "rune-text-types",
  "rune-unicode",
  "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1310,6 +1334,7 @@ version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=d2a013388cea7e5d9e11986ecf7d385a30f89bba#d2a013388cea7e5d9e11986ecf7d385a30f89bba"
 dependencies = [
  "bytemuck",
+ "js-sys",
  "libc",
  "procwatch",
  "rune-core",
@@ -1323,6 +1348,8 @@ dependencies = [
  "rune-text-fonts",
  "rune-text-types",
  "rune-win32",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
@@ -1330,10 +1357,12 @@ name = "rune-text-types"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=d2a013388cea7e5d9e11986ecf7d385a30f89bba#d2a013388cea7e5d9e11986ecf7d385a30f89bba"
 dependencies = [
+ "js-sys",
  "rune-core",
  "rune-motion",
  "rune-objc",
  "rune-unicode",
+ "wasm-bindgen",
 ]
 
 [[package]]

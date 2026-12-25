@@ -21,7 +21,7 @@ enum ShelfRow {
     Cards(Side, Vec<Title>),
 }
 
-pub fn page(s: &State, layer: &mut Vec<El>) -> El {
+pub fn page(s: &State, compact: bool, layer: &mut Vec<El>) -> El {
     let mut rows = Vec::new();
     for side in [Side::Local, Side::Remote] {
         if side == Side::Remote && s.local_only {
@@ -31,16 +31,29 @@ pub fn page(s: &State, layer: &mut Vec<El>) -> El {
         rows.push(ShelfRow::Heading(side, titles.len()));
         rows.extend(
             titles
-                .chunks(2)
+                .chunks(if compact { 1 } else { 2 })
                 .map(|titles| ShelfRow::Cards(side, titles.to_vec())),
         );
     }
     let rows = Arc::new(rows);
     let keys = rows.clone();
     let heights = rows.clone();
+    let search = search_field(
+        "library-search",
+        "Search local and remote titles",
+        &s.query,
+        false,
+        |s: &mut State| &mut s.query,
+    );
+    let (inline_search, stacked_search) = if compact {
+        (None, Some(search.w_full()))
+    } else {
+        (Some(search.w(260.0)), None)
+    };
     let controls = row()
         .gap(8.0)
         .items_center()
+        .flex_wrap()
         .child(
             segmented_control(
                 &["Movies", "TV Shows"],
@@ -59,16 +72,7 @@ pub fn page(s: &State, layer: &mut Vec<El>) -> El {
             .build(segmented_kit())
             .animated_changes(),
         )
-        .child(
-            search_field(
-                "library-search",
-                "Search local and remote titles",
-                &s.query,
-                false,
-                |s: &mut State| &mut s.query,
-            )
-            .w(260.0),
-        )
+        .children(inline_search)
         .child(el().grow(1.0))
         .child(
             Switch::new(s.local_only)
@@ -92,6 +96,7 @@ pub fn page(s: &State, layer: &mut Vec<El>) -> El {
         .transition(Transition::none())
         .instant_changes()
         .child(heading("Library"))
+        .children(stacked_search)
         .child(controls)
         .child(
             col()
@@ -126,7 +131,7 @@ pub fn page(s: &State, layer: &mut Vec<El>) -> El {
                                     let mut cards = row().h(CARD_ROW).w_full().gap(10.0).py(4.0);
                                     cards = cards
                                         .children(titles.iter().map(|title| card(s, *side, title)));
-                                    if titles.len() == 1 {
+                                    if !compact && titles.len() == 1 {
                                         cards = cards.child(
                                             el().grow(1.0).min_w(0.0).padding(10.0).a11y_hidden(),
                                         );
@@ -180,7 +185,7 @@ fn missing_text(s: &State, title: &Title) -> Option<String> {
 
 fn shelf_heading(s: &State, side: Side, count: usize) -> El {
     let (label, location) = match side {
-        Side::Local => ("Local", "On this Mac"),
+        Side::Local => ("Local", "On the media server"),
         Side::Remote => ("Remote", "On the Jellyfin server"),
     };
     let shelf = s.shelf(side);

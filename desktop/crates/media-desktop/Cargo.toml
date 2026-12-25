@@ -3,9 +3,24 @@ name = "media-desktop"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 media-client = { path = "../media-client" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "d2a013388cea7e5d9e11986ecf7d385a30f89bba", default-features = false, features = ["accessibility", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "jpeg", "macos-media", "media", "metal-backend", "metal-wgsl-compiler", "png", "text-edit", "text-full", "virtual-list", "webp"] }
+futures-util = "0.3"
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "d2a013388cea7e5d9e11986ecf7d385a30f89bba", default-features = false, features = ["menu", "sortable"] }
-tokio.workspace = true
 time = { version = "0.3", features = ["formatting", "macros"] }
+web-time = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "d2a013388cea7e5d9e11986ecf7d385a30f89bba", default-features = false, features = ["accessibility", "cpu-boot", "desktop-shell", "devtools", "embedded-fonts", "jpeg", "macos-media", "media", "metal-backend", "metal-wgsl-compiler", "png", "text-edit", "text-full", "virtual-list", "webp"] }
+tokio.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "d2a013388cea7e5d9e11986ecf7d385a30f89bba", default-features = false, features = ["a11y-tree", "accessibility", "cpu-boot", "embedded-fonts", "text-edit", "virtual-list", "web-browser"] }
+tokio = { version = "1", features = ["macros", "sync"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Blob", "CanvasRenderingContext2d", "Document", "HtmlCanvasElement", "ImageBitmap", "ImageData", "Location", "Window"] }
