@@ -482,6 +482,10 @@ pub struct GalleryImage {
 pub struct ArtworkSelection {
     pub poster: String,
     pub thumb: String,
+    #[serde(default)]
+    pub has_poster: bool,
+    #[serde(default)]
+    pub has_thumb: bool,
 }
 
 #[derive(Deserialize)]

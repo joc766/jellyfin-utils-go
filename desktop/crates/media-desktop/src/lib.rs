@@ -259,6 +259,99 @@ mod tests {
         app.frame(1.0 / 60.0);
     }
 
+    fn compact_app(queue: bool) -> Runtime<State> {
+        let mut state = State::new();
+        state.fixture(queue);
+        Runtime::new(state, view::app, (390.0, 844.0), Env::new(true, 1.0))
+    }
+
+    fn element(app: &Runtime<State>, key: &str) -> rune::ElementInfo {
+        app.elements()
+            .into_iter()
+            .find(|node| node.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} is not mounted"))
+    }
+
+    #[test]
+    fn mobile_navigation_drawer_and_current_job_bar() {
+        let mut app = compact_app(false);
+        app.frame(0.0);
+        assert!(app.find("navigation-sidebar").is_none());
+        assert!(app.find("bottom-navigation").is_none());
+        assert!(app.find("open-navigation").is_some());
+        assert!(app.find("current-job-bar").is_some());
+        let library_scroll = element(&app, "library-scroll").rect;
+        let search = element(&app, "library-search").rect;
+        assert!(
+            search[1] >= library_scroll[1],
+            "{search:?} {library_scroll:?}"
+        );
+        let header = element(&app, "mobile-header").rect;
+        assert!(
+            header[1] >= library_scroll[1],
+            "{header:?} {library_scroll:?}"
+        );
+        let bar = element(&app, "current-job-bar").rect;
+        assert!(
+            bar[1] < library_scroll[1] + library_scroll[3],
+            "job bar should overlay the scroll area: {bar:?} {library_scroll:?}"
+        );
+        assert!(
+            bar[0] >= 0.0 && bar[0] + bar[2] <= 390.0,
+            "job bar should fit the viewport: {bar:?}"
+        );
+        assert!(!app.state.navigation.is_open());
+
+        click(&mut app, "open-navigation");
+        app.settle_all();
+        app.frame(0.0);
+        assert!(app.state.navigation.is_open());
+        assert!(app.find("server-connection").is_some());
+        assert!(app.find("open-web").is_some());
+        let open_web = element(&app, "open-web").rect;
+        let queue = element(&app, "queue").rect;
+        assert!(open_web[1] > queue[1] + 100.0, "{open_web:?} {queue:?}");
+
+        click(&mut app, "queue");
+        app.settle_all();
+        app.frame(0.0);
+        assert!(app.state.queue_open);
+        assert!(!app.state.navigation.is_open());
+        assert!(app.find("current-job-bar").is_none());
+        let job_list = element(&app, "job-list").rect;
+        let queue_view = element(&app, "queue-view").rect;
+        assert!(queue_view[1] >= job_list[1], "{queue_view:?} {job_list:?}");
+
+        click(&mut app, "open-navigation");
+        app.settle_all();
+        app.frame(0.0);
+        click(&mut app, "library");
+        app.settle_all();
+        app.frame(0.0);
+        assert!(!app.state.queue_open);
+        assert!(!app.state.navigation.is_open());
+
+        click(&mut app, "current-job-bar");
+        app.frame(0.0);
+        assert!(app.state.queue_open);
+    }
+
+    #[test]
+    fn mobile_edge_swipe_opens_navigation_drawer() {
+        let mut app = compact_app(false);
+        app.frame(0.0);
+        app.pointer_down(6.0, 300.0);
+        app.frame(1.0 / 60.0);
+        app.pointer_move(90.0, 300.0);
+        app.frame(1.0 / 60.0);
+        app.pointer_move(220.0, 300.0);
+        app.frame(1.0 / 60.0);
+        app.pointer_up(220.0, 300.0);
+        app.settle_all();
+        app.frame(0.0);
+        assert!(app.state.navigation.is_open());
+    }
+
     #[test]
     fn transfer_arrows_follow_the_comparison_and_open_a_review() {
         let mut state = State::new();

@@ -4,12 +4,12 @@ use media_client::{Job, JobAction, Kind};
 use rune::tok::{self, Theme, type_};
 use rune::{
     Chord, ChordKey, ChordMod, Color, Cursor, Curve, Cx, Easing, El, Icon, Key, KeyEvent,
-    ScrollSpec, SurfaceFit, Transition, Tx, col, el, row, text,
+    ScrollSpec, SurfaceFit, SwipeEdge, Transition, Tx, col, el, row, text,
 };
 use rune_kit_core::sortable::{SortableItem, SortableList, watch_scroll_viewport};
 use rune_kit_core::{
-    Badge, Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Loader,
-    PaletteSeed, Progress, ProgressCircle, SegmentedControl, SegmentedLook, Select,
+    Badge, Button, ButtonVariant, ControlSize, Dialog, Drawer, IconButton, IconButtonVariant, Kit,
+    Loader, PaletteSeed, Progress, ProgressCircle, SegmentedControl, SegmentedLook, Select,
     SelectAppearance,
 };
 
@@ -88,6 +88,23 @@ pub fn queued_badge(label: impl Into<String>) -> El {
         .colors(info.bg, info.fg, Some(info.border))
         .build(kit())
         .w_fit()
+}
+
+pub fn mobile_header(_s: &State) -> El {
+    row()
+        .key("mobile-header")
+        .w_full()
+        .h(44.0)
+        .px(8.0)
+        .gap(8.0)
+        .items_center()
+        .child(icon_button(
+            "open-navigation",
+            "Open navigation",
+            &rune_kit_core::shell::SIDEBAR,
+            |s| drop(s.navigation.open()),
+        ))
+        .child(muted("Media Manager"))
 }
 
 pub fn heading(label: impl Into<String>) -> El {
@@ -320,10 +337,10 @@ fn sidebar(s: &State) -> El {
         ))
         .child(el().grow(1.0))
         .child(sidebar_web_link(collapsed))
-        .child(connection_indicator(s))
+        .child(connection_indicator(s, collapsed))
 }
 
-fn connection_indicator(s: &State) -> El {
+fn connection_indicator(s: &State, collapsed: bool) -> El {
     let status = s.connection_status();
     let color = match status {
         "Connected" => Color::srgb(0x74c9a6),
@@ -340,7 +357,7 @@ fn connection_indicator(s: &State) -> El {
         .h(24.0)
         .items_center()
         .child(el().w(7.0).h(7.0).radius(4.0).fill(color).a11y_hidden());
-    if s.sidebar_collapsed {
+    if collapsed {
         indicator.center()
     } else {
         indicator.px(8.0).gap(8.0).child(muted(status))
@@ -414,6 +431,61 @@ fn sidebar_web_link(collapsed: bool) -> El {
     })
 }
 
+fn navigate_library_from_drawer(s: &mut State) {
+    s.open_library();
+    drop(s.navigation.close());
+}
+
+fn navigate_queue_from_drawer(s: &mut State) {
+    s.open_queue();
+    drop(s.navigation.close());
+}
+
+fn navigation_drawer(s: &State) -> Drawer {
+    let active = s.jobs.value.as_ref().map_or(0, |page| {
+        page.jobs.iter().filter(|job| !job.finished).count()
+    });
+    Drawer::new("navigation", &s.navigation)
+        .edge(SwipeEdge::Left)
+        .width(280.0)
+        .edge_width(24.0)
+        .pointer_edge_drag(true)
+        .title("Media Manager")
+        .close_button(true)
+        .close_label("Close navigation")
+        .bind(|s: &mut State| &mut s.navigation)
+        .child(
+            sidebar_button(
+                false,
+                "library",
+                "Library",
+                &icons::LIBRARY,
+                !s.queue_open,
+                navigate_library_from_drawer,
+            )
+            .h(48.0),
+        )
+        .child(
+            sidebar_button(
+                false,
+                "queue",
+                format!("Queue · {active}"),
+                &icons::QUEUE,
+                s.queue_open,
+                navigate_queue_from_drawer,
+            )
+            .h(48.0),
+        )
+        .footer(
+            col()
+                .w_full()
+                .grow(1.0)
+                .gap(10.0)
+                .child(sidebar_web_link(false))
+                .child(connection_indicator(s, false)),
+        )
+}
+
 fn shortcuts(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if TOGGLE_SIDEBAR_SHORTCUT.matches_tx(event, tx) {
         s.toggle_sidebar();
@@ -438,7 +510,8 @@ fn shortcuts(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn app(s: &State, cx: &mut Cx<State>) -> El {
     cx.press_cursor(Cursor::Pointer);
     let chrome = cx.chrome_insets();
-    let compact = cx.window_size().0 < 700.0;
+    let window_size = cx.window_size();
+    let compact = window_size.0 < 700.0;
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
     let leading_inset = if cfg!(target_os = "macos") {
         chrome.leading.max(70.0)
@@ -451,7 +524,7 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(target_arch = "wasm32")]
     let preview = None;
     let content = if s.queue_open {
-        queue(s)
+        queue(s, compact)
     } else if let Some(preview) = preview {
         preview
     } else if let Some(project) = &s.project {
@@ -459,9 +532,7 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         crate::library::page(s, compact, &mut layer)
     };
-    let running = s.jobs.value.iter().flat_map(|page| &page.jobs).find(|job| {
-        !job.finished && !matches!(job.status.as_str(), "queued" | "paused") && !job.cleaning_up
-    });
+    let running = s.running_job();
     let waiting = s
         .jobs
         .value
@@ -482,13 +553,20 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
                 .map(|error| muted(format!("Could not connect: {error}")).key("connection-error")),
         )
         .child(content);
-    let current_job = running.filter(|_| !s.queue_open && !compact);
+    let current_job = running.filter(|_| !s.queue_open);
     if let Some(job) = current_job {
-        main = main.child(current_job_bar(s, job, waiting));
+        let bar = current_job_bar(s, job, waiting, compact);
+        // On the library page the bar floats over the scrolling content; on a
+        // project page it stays in the layout so it does not cover file controls.
+        main = main.child(if s.project.is_none() {
+            bar.pin(Some(10.0), None, Some(10.0), Some(10.0))
+        } else {
+            bar.w_full()
+        });
     }
     let toast_inset = if current_job.is_some() { 118.0 } else { 48.0 };
     layer.extend(actions::notifications(s, toast_inset));
-    actions::render_dialogs(s, compact, &mut layer);
+    actions::render_dialogs(s, compact, window_size.0, &mut layer);
     if s.queue_open && s.history_open {
         history_filter_dialog(s, &mut layer);
     }
@@ -502,60 +580,9 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(theme().bg)
-        .pt(chrome.top.max(safe_top))
-        .pr(safe_right)
-        .pb(safe_bottom)
-        .pl(safe_left)
         .on_menu_shortcut(shortcuts);
-    let root = if compact {
-        let active = s
-            .jobs
-            .value
-            .iter()
-            .flat_map(|page| &page.jobs)
-            .filter(|job| !job.finished)
-            .count();
-        root.child(
-            row()
-                .px(10.0)
-                .items_center()
-                .child(connection_indicator(s).grow(1.0))
-                .child(sidebar_web_link(true).w(44.0)),
-        )
-        .child(main)
-        .child(
-            row()
-                .key("bottom-navigation")
-                .gap(6.0)
-                .padding(8.0)
-                .fill(kit().c.layer_01)
-                .child(
-                    sidebar_button(
-                        false,
-                        "library",
-                        "Library",
-                        &icons::LIBRARY,
-                        !s.queue_open,
-                        State::open_library,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h(44.0),
-                )
-                .child(
-                    sidebar_button(
-                        false,
-                        "queue",
-                        format!("Queue · {active}"),
-                        &icons::QUEUE,
-                        s.queue_open,
-                        State::open_queue,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h(44.0),
-                ),
-        )
+    let mut root = if compact {
+        root.child(main)
     } else {
         root.children((!cfg!(target_arch = "wasm32")).then(|| titlebar(s, leading_inset)))
             .child(
@@ -567,7 +594,24 @@ pub fn app(s: &State, cx: &mut Cx<State>) -> El {
                     .child(main),
             )
     };
-    rune_kit_core::root(root, layer)
+    // Keep the safe-area bands outside the dialog layer. In an iOS PWA the
+    // status bar samples whatever is underneath it; a full-window scrim makes
+    // that strip look blurred or dimmed when a dialog opens.
+    if compact {
+        let drawer = navigation_drawer(s);
+        root = drawer.attach_edge_swipe(root, cx);
+        drawer.build(kit(), cx, &mut layer);
+    }
+    col()
+        .key("window-shell")
+        .w_full()
+        .h_full()
+        .fill(theme().bg)
+        .pt(chrome.top.max(safe_top) + if s.standalone_pwa { 12.0 } else { 0.0 })
+        .pr(safe_right)
+        .pb(safe_bottom)
+        .pl(safe_left)
+        .child(rune_kit_core::root(root, layer).grow(1.0).min_h(0.0))
 }
 
 fn cancel_job_dialog(s: &State, job: &Job, layer: &mut Vec<El>) {
@@ -628,7 +672,7 @@ fn capitalized(value: &str) -> String {
     }
 }
 
-fn current_job_bar(s: &State, job: &Job, waiting: usize) -> El {
+fn current_job_bar(s: &State, job: &Job, waiting: usize, compact: bool) -> El {
     let title = s.job_title(job);
     let action = job
         .transfer_phase
@@ -647,15 +691,68 @@ fn current_job_bar(s: &State, job: &Job, waiting: usize) -> El {
         .filter(|seconds| *seconds > 0.0)
         .map(|seconds| format!("{} left", clock_text(seconds)));
     let accent = job_accent();
-    let mut bar = row()
-        .w(200.0)
-        .h(4.0)
-        .radius(2.0)
-        .fill(theme().control_track);
-    if percent > 0.0 {
-        bar = bar
-            .child(el().grow(percent as f32).radius(2.0).fill(accent))
-            .child(el().grow((100.0 - percent) as f32));
+    let progress_bar = |width: Option<f32>| {
+        let mut bar = row().h(4.0).radius(2.0).fill(theme().control_track);
+        bar = match width {
+            Some(width) => bar.w(width),
+            None => bar.w_full(),
+        };
+        if percent > 0.0 {
+            bar = bar
+                .child(el().grow(percent as f32).radius(2.0).fill(accent))
+                .child(el().grow((100.0 - percent) as f32));
+        }
+        bar
+    };
+    let open_queue = |s: &mut State, tx: &mut Tx| {
+        s.open_queue();
+        tx.instant();
+    };
+    // Preserve the accent gradient but blend its stops against the opaque page
+    // background so overlaid content cannot show through.
+    let bar_start = theme().bg.mix(accent, 0.22);
+    let bar_end = theme().bg.mix(accent, 0.07);
+    if compact {
+        let detail = match &remaining {
+            Some(remaining) => format!("{detail} · {remaining}"),
+            None => detail,
+        };
+        return interactive(
+            col()
+                .key("current-job-bar")
+                .transition(Transition::none())
+                .role("button")
+                .label("Current job · Open queue")
+                .focusable(true)
+                .padding(10.0)
+                .gap(7.0)
+                .radius(10.0)
+                .linear_gradient(0.0, [(0.0, bar_start), (1.0, bar_end)])
+                .border(1.0, accent.alpha(0.30))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .items_center()
+                        .child(glyph(&icons::ACTIVITY, 18.0, accent))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(text(title).font(type_::BODY).color(theme().text).truncate())
+                                .child(muted(detail)),
+                        )
+                        .child(
+                            text(format!("{percent:.0}%"))
+                                .font(type_::TITLE)
+                                .color(accent),
+                        )
+                        .child(glyph(&icons::CHEVRON_RIGHT, 16.0, theme().text_secondary)),
+                )
+                .child(progress_bar(None)),
+        )
+        .on_press(open_queue);
     }
     let mut bar_row = row()
         .gap(12.0)
@@ -669,7 +766,7 @@ fn current_job_bar(s: &State, job: &Job, waiting: usize) -> El {
                 .child(text(title).font(type_::BODY).color(theme().text).truncate())
                 .child(muted(detail)),
         )
-        .child(bar)
+        .child(progress_bar(Some(200.0)))
         .child(
             text(format!("{percent:.0}%"))
                 .font(type_::TITLE)
@@ -686,142 +783,146 @@ fn current_job_bar(s: &State, job: &Job, waiting: usize) -> El {
             .role("button")
             .label("Current job · Open queue")
             .focusable(true)
-            .w_full()
             .px(14.0)
             .h(56.0)
             .radius(10.0)
-            .linear_gradient(0.0, [(0.0, accent.alpha(0.22)), (1.0, accent.alpha(0.07))])
-            .border(1.0, accent.alpha(0.30))
-            .on_press(|s: &mut State, tx: &mut Tx| {
-                s.open_queue();
-                tx.instant();
-            }),
+            .linear_gradient(0.0, [(0.0, bar_start), (1.0, bar_end)])
+            .border(1.0, accent.alpha(0.30)),
     )
+    .on_press(open_queue)
 }
 
-fn queue(s: &State) -> El {
-    let mut pane = col()
+fn queue(s: &State, compact: bool) -> El {
+    let load = if s.history_open { &s.history } else { &s.jobs };
+    let mut content = col()
+        .w_full()
+        .gap(10.0)
+        .pb(12.0)
+        .children(compact.then(|| mobile_header(s)))
+        .child(heading("Queue"))
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    segmented_control(&["Active", "History"], Some(usize::from(s.history_open)))
+                        .key("queue-view")
+                        .label("Queue view")
+                        .segment_key(0, "active-jobs")
+                        .segment_key(1, "history")
+                        .icon(0, &icons::ACTIVITY)
+                        .icon(1, &icons::CLOCK)
+                        .fit()
+                        .on_pick(|s: &mut State, index, _| {
+                            if index == 1 {
+                                s.history_open = true;
+                                s.load_history(None);
+                            } else {
+                                s.history_open = false;
+                            }
+                        })
+                        .build(segmented_kit())
+                        .animated_changes(),
+                )
+                .child(icon_button(
+                    "refresh-jobs",
+                    "Refresh queue",
+                    &icons::REFRESH,
+                    |s| {
+                        if s.history_open {
+                            s.load_history(None)
+                        } else {
+                            s.refresh_jobs()
+                        }
+                    },
+                )),
+        );
+    if let Some(status) = load_status(load, "jobs") {
+        content = content.child(status);
+    }
+    if s.history_open {
+        content = content.child(history_view(s));
+    } else {
+        if let Some(error) = &s.queue_error {
+            content = content.child(body(error));
+        }
+        if s.queue_busy && s.pending_queue_order.is_none() {
+            content = content.child(muted("Updating queue…"));
+        }
+        let mut list = col().w_full().gap(5.0);
+        if let Some(page) = &load.value {
+            let mut waiting_rows: Vec<_> = waiting_jobs(page).collect();
+            if let Some(order) = &s.pending_queue_order {
+                waiting_rows.sort_by_cached_key(|job| {
+                    order
+                        .iter()
+                        .position(|&id| id == job.id)
+                        .unwrap_or(order.len())
+                });
+            }
+            let waiting: Arc<[u64]> = waiting_rows.iter().map(|job| job.id).collect();
+            let group = |list: El, heading, statuses: &[&str]| {
+                let mut group = page
+                    .jobs
+                    .iter()
+                    .filter(|job| !job.finished && statuses.contains(&job.status.as_str()))
+                    .peekable();
+                if group.peek().is_some() {
+                    list.child(body(heading))
+                        .children(group.map(|job| queue_row(s, job, &waiting)))
+                } else {
+                    list
+                }
+            };
+            list = group(list, "Running", &["running"]);
+            if !waiting.is_empty() {
+                let items = waiting_rows
+                    .into_iter()
+                    .map(|job| waiting_item(s, job, &waiting));
+                let order = waiting.clone();
+                let sortable = SortableList::new(WAITING_LIST)
+                    .label("Waiting jobs")
+                    .gap(5.0)
+                    .scroll_viewport_key(JOB_LIST)
+                    .state(&s.queue_sortable, |s: &mut State| &mut s.queue_sortable)
+                    .items(items)
+                    .on_move_tx(move |s, movement, tx| {
+                        if let Ok(id) = movement.item_id.parse()
+                            && order.get(movement.from_index) == Some(&id)
+                            && movement.to_index < order.len()
+                        {
+                            move_waiting_job(s, &order, movement.from_index, movement.to_index, tx);
+                        }
+                    })
+                    .build(kit())
+                    .max_w(900.0);
+                list = list.child(body("Waiting")).child(sortable);
+            }
+            list = group(
+                list,
+                "Paused and stopping",
+                &["paused", "pausing", "cancelling"],
+            );
+            if page.jobs.iter().all(|job| job.finished) {
+                list = list.child(muted("No active or waiting jobs"));
+            }
+        }
+        content = content.child(list);
+    }
+    let scroll = col()
+        .key(JOB_LIST)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(content);
+    col()
         .key("queue-page")
         .transition(Transition::none())
         .instant_changes()
         .grow(1.0)
         .min_h(0.0)
-        .gap(10.0)
-        .child(heading("Queue"));
-    let load = if s.history_open { &s.history } else { &s.jobs };
-    pane = pane.child(
-        row()
-            .gap(8.0)
-            .items_center()
-            .child(
-                segmented_control(&["Active", "History"], Some(usize::from(s.history_open)))
-                    .key("queue-view")
-                    .label("Queue view")
-                    .segment_key(0, "active-jobs")
-                    .segment_key(1, "history")
-                    .icon(0, &icons::ACTIVITY)
-                    .icon(1, &icons::CLOCK)
-                    .fit()
-                    .on_pick(|s: &mut State, index, _| {
-                        if index == 1 {
-                            s.history_open = true;
-                            s.load_history(None);
-                        } else {
-                            s.history_open = false;
-                        }
-                    })
-                    .build(segmented_kit())
-                    .animated_changes(),
-            )
-            .child(icon_button(
-                "refresh-jobs",
-                "Refresh queue",
-                &icons::REFRESH,
-                |s| {
-                    if s.history_open {
-                        s.load_history(None)
-                    } else {
-                        s.refresh_jobs()
-                    }
-                },
-            )),
-    );
-    if let Some(status) = load_status(load, "jobs") {
-        pane = pane.child(status);
-    }
-    if s.history_open {
-        return pane.child(history_view(s));
-    }
-    if let Some(error) = &s.queue_error {
-        pane = pane.child(body(error));
-    }
-    if s.queue_busy && s.pending_queue_order.is_none() {
-        pane = pane.child(muted("Updating queue…"));
-    }
-    let mut list = col()
-        .key(JOB_LIST)
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(5.0)
-        .scroll(ScrollSpec::default());
-    if let Some(page) = &load.value {
-        let mut waiting_rows: Vec<_> = waiting_jobs(page).collect();
-        if let Some(order) = &s.pending_queue_order {
-            waiting_rows.sort_by_cached_key(|job| {
-                order
-                    .iter()
-                    .position(|&id| id == job.id)
-                    .unwrap_or(order.len())
-            });
-        }
-        let waiting: Arc<[u64]> = waiting_rows.iter().map(|job| job.id).collect();
-        let group = |list: El, heading, statuses: &[&str]| {
-            let mut group = page
-                .jobs
-                .iter()
-                .filter(|job| !job.finished && statuses.contains(&job.status.as_str()))
-                .peekable();
-            if group.peek().is_some() {
-                list.child(body(heading))
-                    .children(group.map(|job| queue_row(s, job, &waiting)))
-            } else {
-                list
-            }
-        };
-        list = group(list, "Running", &["running"]);
-        if !waiting.is_empty() {
-            let items = waiting_rows
-                .into_iter()
-                .map(|job| waiting_item(s, job, &waiting));
-            let order = waiting.clone();
-            let sortable = SortableList::new(WAITING_LIST)
-                .label("Waiting jobs")
-                .gap(5.0)
-                .scroll_viewport_key(JOB_LIST)
-                .state(&s.queue_sortable, |s: &mut State| &mut s.queue_sortable)
-                .items(items)
-                .on_move_tx(move |s, movement, tx| {
-                    if let Ok(id) = movement.item_id.parse()
-                        && order.get(movement.from_index) == Some(&id)
-                        && movement.to_index < order.len()
-                    {
-                        move_waiting_job(s, &order, movement.from_index, movement.to_index, tx);
-                    }
-                })
-                .build(kit())
-                .max_w(900.0);
-            list = list.child(body("Waiting")).child(sortable);
-        }
-        list = group(
-            list,
-            "Paused and stopping",
-            &["paused", "pausing", "cancelling"],
-        );
-        if page.jobs.iter().all(|job| job.finished) {
-            list = list.child(muted("No active or waiting jobs"));
-        }
-    }
-    pane.child(watch_scroll_viewport(list, WAITING_LIST))
+        .child(watch_scroll_viewport(scroll, WAITING_LIST))
 }
 
 fn waiting_item(s: &State, job: &Job, waiting: &Arc<[u64]>) -> SortableItem {
@@ -1028,12 +1129,7 @@ fn history_card(s: &State, job: &Job, selected: bool) -> El {
 fn history_view(s: &State) -> El {
     const DATE: &[time::format_description::FormatItem<'static>] =
         time::macros::format_description!("[year]-[month]-[day]");
-    let mut list = col()
-        .key("history-list")
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(7.0)
-        .scroll(ScrollSpec::default());
+    let mut list = col().key("history-list").w_full().gap(7.0);
     if let Some(job) = &s.actions.history_job {
         list = list.child(history_card(s, job, true));
     }
@@ -1103,8 +1199,7 @@ fn history_view(s: &State) -> El {
     let filter_count = usize::from(!s.history_filters.outcome.is_empty())
         + usize::from(!s.history_filters.kind.is_empty());
     col()
-        .grow(1.0)
-        .min_h(0.0)
+        .w_full()
         .gap(8.0)
         .child(
             row()

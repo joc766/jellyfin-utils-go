@@ -9,8 +9,8 @@ use media_client::{
     Movie, ReadError, ReadResult, Result, Side, Title, TitleFile, Tree,
 };
 use rune::{Pixels, TextEdit, Tx, Waker};
-use rune_kit_core::SelectState;
 use rune_kit_core::sortable::SortableState;
+use rune_kit_core::{DrawerState, SelectState};
 
 use crate::image_cache::ImageCache;
 #[cfg(not(target_arch = "wasm32"))]
@@ -258,10 +258,12 @@ enum Update {
 
 pub struct State {
     pub server: String,
+    pub standalone_pwa: bool,
     pub offline: bool,
     pub connection_error: Option<String>,
     pub queue_open: bool,
     pub sidebar_collapsed: bool,
+    pub navigation: DrawerState,
     pub history_open: bool,
     pub kind: Kind,
     pub query: TextEdit,
@@ -337,13 +339,28 @@ impl State {
         let server = web_sys::window()
             .and_then(|window| window.location().origin().ok())
             .unwrap_or_default();
+        #[cfg(target_arch = "wasm32")]
+        let standalone_pwa = web_sys::window()
+            .and_then(|window| {
+                js_sys::Reflect::get(
+                    &window,
+                    &wasm_bindgen::JsValue::from_str("__MEDIA_MANAGER_STANDALONE__"),
+                )
+                .ok()
+            })
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        #[cfg(not(target_arch = "wasm32"))]
+        let standalone_pwa = false;
         let (send, receive) = mpsc::channel();
         Self {
             server,
+            standalone_pwa,
             offline: false,
             connection_error: None,
             queue_open: false,
             sidebar_collapsed: false,
+            navigation: DrawerState::new(),
             history_open: false,
             kind: Kind::Movie,
             query: TextEdit::new(""),
@@ -907,6 +924,18 @@ impl State {
             side,
             kind,
         ))
+    }
+
+    pub fn running_job(&self) -> Option<&Job> {
+        self.jobs
+            .value
+            .iter()
+            .flat_map(|page| &page.jobs)
+            .find(|job| {
+                !job.finished
+                    && !matches!(job.status.as_str(), "queued" | "paused")
+                    && !job.cleaning_up
+            })
     }
 
     pub fn job_title(&self, job: &Job) -> String {

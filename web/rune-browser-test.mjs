@@ -40,6 +40,9 @@ try {
     await tap(page.getByRole("button", { name: "File actions" }));
     await tap(page.getByRole("menuitem", { name: "File information" }));
     await tap(page.getByRole("button", { name: "Back to files" }));
+    await page.waitForTimeout(1000);
+    await tap(page.getByRole("button", { name: "Open navigation" }).first());
+    await page.waitForTimeout(1000);
     await tap(page.getByRole("button", { name: /Queue · 0/ }).first());
     await page.getByRole("radio", { name: "History" }).waitFor();
     await page.setViewportSize({ width: 1280, height: 800 });

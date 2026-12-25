@@ -9,7 +9,7 @@ use rune_kit_core::{
 use crate::icons;
 use crate::state::{State, actions};
 use crate::view::{
-    glyph, heading, icon_button, interactive, kit, load_status, muted, queued_badge,
+    glyph, heading, icon_button, interactive, kit, load_status, mobile_header, muted, queued_badge,
     segmented_control, segmented_kit, size, theme,
 };
 
@@ -92,15 +92,12 @@ pub fn page(s: &State, compact: bool, layer: &mut Vec<El>) -> El {
         .key("library-page")
         .grow(1.0)
         .min_h(0.0)
-        .gap(9.0)
         .transition(Transition::none())
         .instant_changes()
-        .child(heading("Library"))
-        .children(stacked_search)
-        .child(controls)
         .child(
             col()
                 .key("library-scroll")
+                .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
@@ -115,35 +112,58 @@ pub fn page(s: &State, compact: bool, layer: &mut Vec<El>) -> El {
                 .child(
                     col()
                         .w_full()
-                        .growth(GrowthSpec::default())
-                        .virtual_rows(
-                            rows.len(),
-                            CARD_ROW,
-                            move |_: &State, i| match &keys[i] {
-                                ShelfRow::Heading(side, _) => format!("shelf-{side}").into(),
-                                ShelfRow::Cards(side, titles) => {
-                                    format!("{side}/{}", titles[0].folder).into()
-                                }
-                            },
-                            move |s: &State, i| match &rows[i] {
-                                ShelfRow::Heading(side, count) => shelf_heading(s, *side, *count),
-                                ShelfRow::Cards(side, titles) => {
-                                    let mut cards = row().h(CARD_ROW).w_full().gap(10.0).py(4.0);
-                                    cards = cards
-                                        .children(titles.iter().map(|title| card(s, *side, title)));
-                                    if !compact && titles.len() == 1 {
-                                        cards = cards.child(
-                                            el().grow(1.0).min_w(0.0).padding(10.0).a11y_hidden(),
-                                        );
-                                    }
-                                    cards
-                                }
-                            },
-                        )
-                        .virtual_row_heights(move |_: &State, i| match heights[i] {
-                            ShelfRow::Heading(..) => SHELF_HEADER,
-                            ShelfRow::Cards(..) => CARD_ROW,
-                        }),
+                        .gap(9.0)
+                        .pb(if s.running_job().is_some() {
+                            84.0
+                        } else {
+                            12.0
+                        })
+                        .children(compact.then(|| mobile_header(s)))
+                        .child(heading("Library"))
+                        .children(stacked_search)
+                        .child(controls)
+                        .child(
+                            col()
+                                .w_full()
+                                .growth(GrowthSpec::default())
+                                .virtual_rows(
+                                    rows.len(),
+                                    CARD_ROW,
+                                    move |_: &State, i| match &keys[i] {
+                                        ShelfRow::Heading(side, _) => {
+                                            format!("shelf-{side}").into()
+                                        }
+                                        ShelfRow::Cards(side, titles) => {
+                                            format!("{side}/{}", titles[0].folder).into()
+                                        }
+                                    },
+                                    move |s: &State, i| match &rows[i] {
+                                        ShelfRow::Heading(side, count) => {
+                                            shelf_heading(s, *side, *count)
+                                        }
+                                        ShelfRow::Cards(side, titles) => {
+                                            let mut cards =
+                                                row().h(CARD_ROW).w_full().gap(10.0).py(4.0);
+                                            cards = cards.children(
+                                                titles.iter().map(|title| card(s, *side, title)),
+                                            );
+                                            if !compact && titles.len() == 1 {
+                                                cards = cards.child(
+                                                    el().grow(1.0)
+                                                        .min_w(0.0)
+                                                        .padding(10.0)
+                                                        .a11y_hidden(),
+                                                );
+                                            }
+                                            cards
+                                        }
+                                    },
+                                )
+                                .virtual_row_heights(move |_: &State, i| match heights[i] {
+                                    ShelfRow::Heading(..) => SHELF_HEADER,
+                                    ShelfRow::Cards(..) => CARD_ROW,
+                                }),
+                        ),
                 ),
         );
     library_actions_overlay(s, layer);

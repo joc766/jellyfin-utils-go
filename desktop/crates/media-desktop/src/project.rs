@@ -168,17 +168,11 @@ fn page(s: &State, project: &Project, compact: bool, layer: &mut Vec<El>) -> El 
         .grow(1.0)
         .min_h(0.0)
         .gap(12.0)
-        .scroll(ScrollSpec::default())
-        .child(hero);
-    if let Some(banner) = cleanup_banner(s, project) {
-        scroll = scroll.child(banner);
+        .scroll(ScrollSpec::default());
+    if compact {
+        scroll = scroll.child(crate::view::mobile_header(s));
     }
-    col()
-        .key("project-main")
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .gap(10.0)
+    scroll = scroll
         .child(
             row().gap(8.0).flex_wrap().child(
                 Button::new("Back to Library")
@@ -189,6 +183,16 @@ fn page(s: &State, project: &Project, compact: bool, layer: &mut Vec<El>) -> El 
                     .key("back-library"),
             ),
         )
+        .child(hero);
+    if let Some(banner) = cleanup_banner(s, project) {
+        scroll = scroll.child(banner);
+    }
+    col()
+        .key("project-main")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(10.0)
         .child(scroll.child(files(s, project, compact, layer)))
 }
 

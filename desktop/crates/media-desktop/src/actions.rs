@@ -284,6 +284,7 @@ struct Artwork {
     thumbnails: HashMap<String, Option<Pixels>>,
     thumbnail_slots: Arc<tokio::sync::Semaphore>,
     current: Option<String>,
+    current_available: bool,
     status: Load<ArtworkUpload>,
     status_generation: u64,
     replace: bool,
@@ -380,7 +381,6 @@ enum ArtworkPrimary {
     SaveAndUpload,
     Replace,
     Upload,
-    RetryCheck,
 }
 
 fn artwork_primary_kind(s: &State, artwork: &Artwork) -> ArtworkPrimary {
@@ -405,9 +405,6 @@ fn artwork_primary_kind(s: &State, artwork: &Artwork) -> ArtworkPrimary {
         } else {
             ArtworkPrimary::Upload
         };
-    }
-    if artwork.status.error.is_some() {
-        return ArtworkPrimary::RetryCheck;
     }
     ArtworkPrimary::None
 }
@@ -1156,6 +1153,7 @@ impl State {
             images: HashMap::new(),
             thumbnails: HashMap::new(),
             current: None,
+            current_available: false,
             thumbnail_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             status: Load::default(),
             status_generation: 0,
@@ -1180,6 +1178,7 @@ impl State {
         artwork.replace = false;
         artwork.replace_prompt = false;
         let (generation, kind, art) = (self.actions.generation, self.kind, artwork.art);
+        let has_current = artwork.current_available;
         let imdb = artwork.imdb.clone();
         let query = artwork.query.text.trim().to_owned();
         if tmdb {
@@ -1202,7 +1201,9 @@ impl State {
                 ))
             });
         }
-        self.review_artwork_upload();
+        if has_current {
+            self.review_artwork_upload();
+        }
     }
 
     fn artwork_thumbnail(&mut self, path: String) {
@@ -1443,7 +1444,6 @@ impl State {
             ArtworkPrimary::SaveAndUpload => self.save_and_upload_artwork(),
             ArtworkPrimary::Replace => self.prompt_replace_artwork(),
             ArtworkPrimary::Upload => self.submit_artwork(),
-            ArtworkPrimary::RetryCheck => self.review_artwork_upload(),
             ArtworkPrimary::None => {}
         }
     }
@@ -1638,11 +1638,12 @@ impl State {
                                 artwork.selected = None;
                                 artwork.status = Load::default();
                                 artwork.status.value = status;
-                                artwork.status.error = Some(error);
+                                artwork.status.error = Some(error.clone());
                                 artwork.status_generation += 1;
                                 artwork.replace = false;
                                 artwork.replace_prompt = false;
                             }
+                            self.notify(error, true, None);
                             self.refresh_saved_artwork();
                         }
                     },
@@ -1659,15 +1660,25 @@ impl State {
             ActionUpdate::Gallery(generation, result, selection)
                 if generation == self.actions.generation =>
             {
+                let mut review = false;
                 if let Some(artwork) = &mut self.actions.artwork {
                     artwork.gallery.finish(result);
                     if let Ok(selection) = selection {
+                        artwork.current_available = if artwork.art == "poster" {
+                            selection.has_poster
+                        } else {
+                            selection.has_thumb
+                        };
                         artwork.current = Some(if artwork.art == "poster" {
                             selection.poster
                         } else {
                             selection.thumb
                         });
                     }
+                    review = artwork.current_available && artwork.selected.is_none();
+                }
+                if review {
+                    self.review_artwork_upload();
                 }
             }
             ActionUpdate::Search(generation, result) if generation == self.actions.generation => {
@@ -1882,7 +1893,7 @@ pub fn tag_control(s: &State, file: &FileCopy) -> El {
         )
 }
 
-pub fn render_dialogs(s: &State, compact: bool, layer: &mut Vec<El>) {
+pub fn render_dialogs(s: &State, compact: bool, window_width: f32, layer: &mut Vec<El>) {
     if let Some(transfer) = &s.actions.transfer {
         transfer_dialog(s, transfer, layer);
     }
@@ -1890,7 +1901,7 @@ pub fn render_dialogs(s: &State, compact: bool, layer: &mut Vec<El>) {
         vmaf_dialog(s, test, layer);
     }
     if let Some(artwork) = &s.actions.artwork {
-        artwork_dialog(s, artwork, compact, layer);
+        artwork_dialog(s, artwork, compact, window_width, layer);
         if artwork.replace_prompt {
             replace_artwork_dialog(artwork, layer);
         }
@@ -2271,7 +2282,83 @@ fn artwork_dialog_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-fn artwork_dialog(s: &State, artwork: &Artwork, compact: bool, layer: &mut Vec<El>) {
+fn artwork_gallery_tile(
+    artwork: &Artwork,
+    candidate: &GalleryImage,
+    blocked: bool,
+    cell_w: f32,
+    cell_h: f32,
+    ratio: f32,
+    accent: Color,
+) -> El {
+    let path = candidate.path.clone();
+    let thumb_path = path.clone();
+    let selected = artwork.selected.as_ref() == Some(&path);
+    let current = artwork.current.as_ref() == Some(&path);
+    let thumb = artwork.thumbnails.get(&path).and_then(Option::as_ref);
+    let dimensions = format!("{} × {}", candidate.width, candidate.height);
+    let mut meta = col()
+        .w_full()
+        .gap(4.0)
+        .items_start()
+        .child(muted(dimensions.clone()));
+    if selected {
+        meta = meta.child(
+            Badge::new("Selected")
+                .icon(&icons::CHECK)
+                .fill(accent)
+                .color(Color::WHITE)
+                .border_color(Color::TRANSPARENT)
+                .build(kit()),
+        );
+    } else if current {
+        meta = meta.child(Badge::new("Current").build(kit()));
+    }
+    crate::view::interactive(
+        col()
+            .key(format!("tmdb-{path}"))
+            .role("button")
+            .label(format!(
+                "TMDb artwork {dimensions}{}",
+                if current { ", current" } else { "" }
+            ))
+            .focusable(true)
+            .size(cell_w, cell_h)
+            .padding(5.0)
+            .gap(5.0)
+            .radius(8.0)
+            .border(2.0, if selected { accent } else { Color::TRANSPARENT })
+            .fill(if selected {
+                accent.alpha(0.12)
+            } else {
+                theme().control_track
+            })
+            .child(artwork_thumbnail_image(thumb, "TMDb", ratio))
+            .child(meta),
+    )
+    .on_press(move |s: &mut State| s.artwork_preview(path.clone(), None))
+    .on_visible(move |s: &mut State, visible, tx| {
+        if visible
+            && s.actions
+                .artwork
+                .as_ref()
+                .is_some_and(|art| !art.thumbnails.contains_key(&thumb_path))
+        {
+            s.artwork_thumbnail(thumb_path.clone());
+        } else {
+            tx.live_only();
+        }
+    })
+    .disabled(blocked)
+}
+
+fn artwork_dialog(
+    s: &State,
+    artwork: &Artwork,
+    compact: bool,
+    window_width: f32,
+    layer: &mut Vec<El>,
+) {
     let blocked = s.actions.busy || artwork.status.pending;
     let title = if artwork.art == "poster" {
         "Change poster"
@@ -2341,12 +2428,15 @@ fn artwork_dialog(s: &State, artwork: &Artwork, compact: bool, layer: &mut Vec<E
 
     let mut candidates = col()
         .key("artwork-candidates")
-        .grow(1.0)
+        .w_full()
         .min_w(0.0)
-        .h(if compact { 240.0 } else { 448.0 })
+        .h(if compact { 300.0 } else { 448.0 })
         .min_h(0.0)
         .gap(8.0)
         .scroll(ScrollSpec::default());
+    if !compact {
+        candidates = candidates.grow(1.0);
+    }
     if artwork.tmdb {
         if let Some(status) = crate::view::load_status(&artwork.gallery, "TMDb gallery") {
             candidates = candidates.child(status.key("artwork-load-status"));
@@ -2355,91 +2445,57 @@ fn artwork_dialog(s: &State, artwork: &Artwork, compact: bool, layer: &mut Vec<E
             if images.is_empty() {
                 candidates = candidates.child(muted("No images available.").key("artwork-empty"));
             }
-            let columns = if artwork.art == "poster" {
-                ARTWORK_POSTER_COLUMNS
-            } else {
-                ARTWORK_THUMB_COLUMNS
-            };
             let ratio = if artwork.art == "poster" {
                 2.0 / 3.0
             } else {
                 16.0 / 9.0
             };
-            candidates = candidates.children(images.chunks(columns).map(|images| {
-                let mut gallery_row = row()
-                    .key(format!("gallery-row-{}", images[0].path))
-                    .w_full()
-                    .gap(8.0)
-                    .items_start();
-                for candidate in images {
-                    let path = candidate.path.clone();
-                    let selected = artwork.selected.as_ref() == Some(&path);
-                    let current = artwork.current.as_ref() == Some(&path);
-                    let thumb = artwork.thumbnails.get(&path).and_then(Option::as_ref);
-                    let thumb_path = path.clone();
-                    let dimensions = format!("{} × {}", candidate.width, candidate.height);
-                    let mut meta = row()
-                        .w_full()
-                        .gap(4.0)
-                        .items_center()
-                        .child(muted(dimensions.clone()).grow(1.0).min_w(0.0));
-                    if selected {
-                        meta = meta.child(
-                            Badge::new("Selected")
-                                .icon(&icons::CHECK)
-                                .fill(accent)
-                                .color(Color::WHITE)
-                                .border_color(Color::TRANSPARENT)
-                                .build(kit()),
-                        );
-                    } else if current {
-                        meta = meta.child(Badge::new("Current").build(kit()));
-                    }
-                    gallery_row = gallery_row.child(
-                        crate::view::interactive(
-                            col()
-                                .key(format!("tmdb-{path}"))
-                                .role("button")
-                                .label(format!(
-                                    "TMDb artwork {dimensions}{}",
-                                    if current { ", current" } else { "" }
-                                ))
-                                .focusable(true)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .padding(5.0)
-                                .gap(5.0)
-                                .radius(8.0)
-                                .border(2.0, if selected { accent } else { Color::TRANSPARENT })
-                                .fill(if selected {
-                                    accent.alpha(0.12)
-                                } else {
-                                    theme().control_track
-                                })
-                                .child(artwork_thumbnail_image(thumb, "TMDb", ratio))
-                                .child(meta),
+            let (cell_w, cell_h) = if artwork.art == "poster" {
+                (140.0, 268.0)
+            } else if compact {
+                let width = (window_width - 56.0).max(120.0);
+                (width, (width - 12.0) * 9.0 / 16.0 + 60.0)
+            } else {
+                (260.0, 208.0)
+            };
+            // Build only the visible thumbnails. A title can have hundreds of
+            // TMDb images; mounting them all makes touch scrolling stall on iOS.
+            candidates =
+                candidates.child(col().key("artwork-gallery").w_full().gap(8.0).virtual_grid(
+                    images.len(),
+                    (cell_w, cell_h),
+                    |s: &State, i| {
+                        let path = s
+                            .actions
+                            .artwork
+                            .as_ref()
+                            .and_then(|art| art.gallery.value.as_ref())
+                            .and_then(|images| images.get(i))
+                            .map_or("", |image| image.path.as_str());
+                        if path.is_empty() {
+                            format!("gallery-{i}").into()
+                        } else {
+                            format!("tmdb-{path}").into()
+                        }
+                    },
+                    move |s: &State, i| {
+                        let Some(artwork) = &s.actions.artwork else {
+                            return el();
+                        };
+                        let Some(candidate) = artwork
+                            .gallery
+                            .value
+                            .as_ref()
+                            .and_then(|images| images.get(i))
+                        else {
+                            return el();
+                        };
+                        let blocked = s.actions.busy || artwork.status.pending;
+                        artwork_gallery_tile(
+                            artwork, candidate, blocked, cell_w, cell_h, ratio, accent,
                         )
-                        .on_press(move |s: &mut State| s.artwork_preview(path.clone(), None))
-                        .on_visible(move |s: &mut State, visible, tx| {
-                            if visible
-                                && s.actions
-                                    .artwork
-                                    .as_ref()
-                                    .is_some_and(|art| !art.thumbnails.contains_key(&thumb_path))
-                            {
-                                s.artwork_thumbnail(thumb_path.clone());
-                            } else {
-                                tx.live_only();
-                            }
-                        })
-                        .disabled(blocked),
-                    );
-                }
-                for _ in images.len()..columns {
-                    gallery_row = gallery_row.child(el().grow(1.0).min_w(0.0));
-                }
-                gallery_row
-            }));
+                    },
+                ));
         }
     } else {
         if artwork.art == "thumb" {
@@ -2574,14 +2630,23 @@ fn artwork_dialog(s: &State, artwork: &Artwork, compact: bool, layer: &mut Vec<E
         .child(muted(caption))
         .children(detail.map(muted));
 
-    let browser = if compact { col() } else { row() }
-        .key("artwork-browser")
-        .w_full()
-        .min_h(0.0)
-        .gap(20.0)
-        .items_start()
-        .child(candidates)
-        .child(preview_col);
+    let browser = if compact {
+        col()
+            .key("artwork-browser")
+            .w_full()
+            .min_h(0.0)
+            .items_start()
+            .child(candidates)
+    } else {
+        row()
+            .key("artwork-browser")
+            .w_full()
+            .min_h(0.0)
+            .gap(20.0)
+            .items_start()
+            .child(candidates)
+            .child(preview_col)
+    };
     let body = col()
         .key("artwork-body")
         .w_full()
@@ -2600,7 +2665,6 @@ fn artwork_dialog(s: &State, artwork: &Artwork, compact: bool, layer: &mut Vec<E
             ArtworkPrimary::Replace => "Replace on Jellyfin",
             ArtworkPrimary::Upload if artwork.status.error.is_some() => "Retry upload",
             ArtworkPrimary::SaveAndUpload | ArtworkPrimary::Upload => "Upload to Jellyfin",
-            ArtworkPrimary::RetryCheck => "Retry Jellyfin check",
             ArtworkPrimary::None => {
                 if artwork_ready_status(artwork).is_some_and(|status| status.uploaded) {
                     "Already on Jellyfin"
@@ -2615,86 +2679,52 @@ fn artwork_dialog(s: &State, artwork: &Artwork, compact: bool, layer: &mut Vec<E
     } else {
         "art-upload"
     };
-    let mut info = col()
-        .key("artwork-footer-info")
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0);
-    if let Some(error) = &artwork.status.error {
-        info = info.child(
-            text(error.clone())
-                .key("artwork-upload-error")
-                .color(kit().c.danger.fg)
-                .wrap(),
-        );
-    } else if artwork.status.pending {
-        info = info.child(muted("Checking Jellyfin…").key("artwork-upload-status"));
-    } else if let Some(status) = artwork_ready_status(artwork) {
-        if status.uploaded {
-            info = info.child(muted("Already on Jellyfin").key("artwork-upload-status"));
-        } else {
-            if !status.destination.is_empty() {
-                info = info.child(
-                    muted(format!("Jellyfin: {}", status.destination)).key("artwork-upload-status"),
-                );
-            }
-            if status.replace {
-                info = info.child(
-                    muted("Replaces the existing artwork on Jellyfin.")
-                        .key("artwork-replace-warning"),
-                );
-            }
-        }
-    } else if artwork_selected_valid(artwork) {
-        info = info.child(
-            muted(format!(
-                "Saves locally, then uploads the selected image to Jellyfin · {provider_label}"
-            ))
-            .key("artwork-upload-hint"),
-        );
-    }
-    if s.actions.busy {
-        info = info.child(muted("Working on Jellyfin upload…").key("artwork-working"));
-    }
     let busy = s.actions.busy;
     let primary_disabled = primary_kind == ArtworkPrimary::None || busy;
-    let footer = if compact { col() } else { row() }
-        .key("artwork-actions")
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(info)
-        .child(
-            Button::new("Save locally")
-                .variant(ButtonVariant::Outline)
-                .disabled(blocked || !artwork_selected_valid(artwork))
-                .on_press(State::save_artwork)
-                .build(kit())
-                .key("art-apply"),
-        )
-        .child(
-            Button::new(primary_label)
-                .variant(if s.actions.busy {
-                    ButtonVariant::Loading
-                } else {
-                    ButtonVariant::Submit
-                })
-                .disabled(primary_disabled)
-                .on_press(State::artwork_primary_action)
-                .build(kit())
-                .key(primary_key),
-        );
+    let footer = if compact {
+        col().items_center()
+    } else {
+        row().justify_end()
+    }
+    .key("artwork-actions")
+    .w_full()
+    .gap(8.0)
+    .items_center()
+    .child(
+        Button::new("Save locally")
+            .variant(ButtonVariant::Outline)
+            .disabled(blocked || !artwork_selected_valid(artwork))
+            .on_press(State::save_artwork)
+            .build(kit())
+            .key("art-apply"),
+    )
+    .child(
+        Button::new(primary_label)
+            .variant(if s.actions.busy {
+                ButtonVariant::Loading
+            } else {
+                ButtonVariant::Submit
+            })
+            .disabled(primary_disabled)
+            .on_press(State::artwork_primary_action)
+            .build(kit())
+            .key(primary_key),
+    );
 
     let mut dialog = Dialog::new("artwork-dialog", title)
         .open(true)
         .width(960.0)
-        .height(700.0)
         .body_padded(true)
         .body_scrollable(true)
         .close_disabled(s.actions.busy)
         .on_close(State::close_action_dialogs)
         .on_key(artwork_dialog_key)
         .footer(footer);
+    if compact {
+        dialog = dialog.fit().layer_margin(12.0);
+    } else {
+        dialog = dialog.height(700.0);
+    }
     if let Some(description) = description {
         dialog = dialog.description(description);
     }
@@ -3352,6 +3382,198 @@ mod tests {
     }
 
     #[test]
+    fn compact_artwork_gallery_is_visible_virtualized_and_inside_safe_area() {
+        let mut state = State::new();
+        state.fixture_project();
+        state.project.as_mut().unwrap().title.folder = "Example [imdbid-tt1234567]".into();
+        state.open_artwork("poster");
+        let mut app = Runtime::new(state, crate::view::app, (390.0, 844.0), Env::new(true, 1.0));
+        app.set_safe_area([47.0, 0.0, 34.0, 0.0]);
+        app.frame(0.0);
+        let gallery = &mut app.state.actions.artwork.as_mut().unwrap().gallery;
+        gallery.finish(Ok((0..200)
+            .map(|index| GalleryImage {
+                path: format!("/art-{index}.jpg"),
+                width: 600,
+                height: 900,
+            })
+            .collect()));
+        app.invalidate();
+        app.frame(1.0 / 60.0);
+        app.settle_all();
+        app.frame(0.0);
+
+        fn element(app: &Runtime<State>, key: &str) -> rune::ElementInfo {
+            app.elements()
+                .into_iter()
+                .find(|node| node.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} is not mounted"))
+        }
+        let candidates = element(&app, "artwork-candidates").rect;
+        assert!(candidates[2] > 300.0, "{candidates:?}");
+        assert!(candidates[3] >= 290.0, "{candidates:?}");
+        assert!(app.find("artwork-preview").is_none());
+
+        let mounted = app
+            .elements()
+            .into_iter()
+            .filter(|node| {
+                node.label
+                    .as_deref()
+                    .is_some_and(|label| label.starts_with("TMDb artwork"))
+            })
+            .count();
+        assert!(
+            mounted > 0 && mounted < 30,
+            "mounted {mounted} of 200 tiles"
+        );
+        let first = element(&app, "tmdb-/art-0.jpg").rect;
+        assert!(
+            first[2] >= 100.0 && first[0] >= candidates[0],
+            "{first:?} {candidates:?}"
+        );
+        click_rect(&mut app, first);
+        app.frame(0.0);
+        assert_eq!(
+            app.state
+                .actions
+                .artwork
+                .as_ref()
+                .unwrap()
+                .selected
+                .as_deref(),
+            Some("/art-0.jpg")
+        );
+
+        let scrim = element(&app, "artwork-dialog-scrim").rect;
+        assert!((scrim[1] - 47.0).abs() < 0.5, "{scrim:?}");
+        assert!((scrim[3] - (844.0 - 47.0 - 34.0)).abs() < 0.5, "{scrim:?}");
+        let dialog = element(&app, "artwork-dialog-dialog").rect;
+        assert!(
+            dialog[1] >= 47.0 && dialog[1] + dialog[3] <= 810.0,
+            "{dialog:?}"
+        );
+    }
+
+    #[test]
+    fn compact_thumbnail_gallery_uses_wide_cards() {
+        let mut state = State::new();
+        state.fixture_project();
+        state.project.as_mut().unwrap().title.folder = "Example [imdbid-tt1234567]".into();
+        state.open_artwork("thumb");
+        state
+            .actions
+            .artwork
+            .as_mut()
+            .unwrap()
+            .gallery
+            .finish(Ok(vec![GalleryImage {
+                path: "/wide.jpg".into(),
+                width: 1920,
+                height: 1080,
+            }]));
+        let mut app = Runtime::new(state, crate::view::app, (390.0, 844.0), Env::new(true, 1.0));
+        app.frame(0.0);
+        app.settle_all();
+        app.frame(0.0);
+        let tile = app
+            .elements()
+            .into_iter()
+            .find(|node| node.key.as_deref() == Some("tmdb-/wide.jpg"))
+            .unwrap();
+        assert!(tile.rect[2] >= 320.0, "{:?}", tile.rect);
+        assert!(app.find("artwork-preview").is_none());
+        assert!(app.find("artwork-footer-info").is_none());
+    }
+
+    #[test]
+    fn artwork_status_waits_for_existing_current_artwork() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let addr = listener.local_addr().unwrap();
+        let mut state = State::new();
+        state.fixture_project();
+        state.project.as_mut().unwrap().title.folder = "Example [imdbid-tt1234567]".into();
+        // Open before attaching a runtime: provider requests are not spawned yet.
+        state.open_artwork("poster");
+        state.client = Some(Client::new(&format!("http://{addr}")).unwrap());
+        state.runtime = Some(runtime);
+        state.waker = Some(Arc::new(|| {}));
+        let generation = state.actions.generation;
+
+        state.apply_action_update(ActionUpdate::Gallery(
+            generation,
+            Ok(vec![]),
+            Ok(ArtworkSelection {
+                poster: String::new(),
+                thumb: String::new(),
+                has_poster: false,
+                has_thumb: false,
+            }),
+        ));
+        assert!(!state.actions.artwork.as_ref().unwrap().current_available);
+        assert!(
+            state
+                .actions
+                .artwork
+                .as_ref()
+                .unwrap()
+                .status
+                .value
+                .is_none()
+        );
+        assert!(
+            state
+                .actions
+                .artwork
+                .as_ref()
+                .unwrap()
+                .status
+                .error
+                .is_none()
+        );
+        state.runtime.as_ref().unwrap().block_on(async {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), listener.accept())
+                    .await
+                    .is_err(),
+                "no poster-status request should run without current artwork"
+            );
+        });
+
+        state.apply_action_update(ActionUpdate::Gallery(
+            generation,
+            Ok(vec![]),
+            Ok(ArtworkSelection {
+                poster: "/poster.jpg".into(),
+                thumb: String::new(),
+                has_poster: true,
+                has_thumb: false,
+            }),
+        ));
+        assert!(state.actions.artwork.as_ref().unwrap().current_available);
+        assert!(state.actions.artwork.as_ref().unwrap().status.pending);
+        state.runtime.as_ref().unwrap().block_on(async {
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(
+                line.starts_with("GET /api/v1/library/poster-status?")
+                    && line.contains("art=poster"),
+                "{line:?}"
+            );
+        });
+    }
+
+    #[test]
     fn artwork_upload_saves_checks_and_queues_in_one_action() {
         use std::time::Duration;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -3581,7 +3803,6 @@ mod tests {
         assert!(app.find("artwork-dialog-dialog").is_some());
         assert!(app.find("art-replace").is_some());
         assert!(app.find("art-upload").is_none());
-        assert!(app.find("artwork-replace-warning").is_some());
         assert!(app.find("artwork-replace-confirm").is_some());
         assert!(app.find("artwork-replace-cancel").is_some());
         assert!(app.find("artwork-replace-destination").is_some());
@@ -3633,7 +3854,7 @@ mod tests {
             .collect()));
         app.invalidate();
         app.frame(1.0 / 60.0);
-        assert!(app.find("gallery-row-/art-0.jpg").is_some());
+        assert!(app.find("tmdb-/art-0.jpg").is_some());
         assert!(
             app.key_warnings().unwrap().is_empty(),
             "{:?}",
